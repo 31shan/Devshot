@@ -1,0 +1,28 @@
+K# Virtual environment
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Build / dist
+build/
+dist/
+*.spec
+*.egg-info/
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Screenshots output (user's own shots, not for repo)
+devshots/
+
+Memory.md
+Tips_and_Gotchas.md
+devshot_project_master_spec_and_roadmap.md

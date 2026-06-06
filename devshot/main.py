@@ -1,0 +1,309 @@
+"""
+Devshot — Stage 3: Background App + Global Hotkey.
+
+Flow:
+  Ctrl+Shift+S (global, system-wide)  OR  tray-icon click  OR  button
+    → window hides
+    → 150 ms delay (lets OS redraw without our window)
+    → grab full screen  [HiDPI-corrected]
+    → show selection overlay  [HiDPI-corrected]
+    → user drags + Enter
+    → captured region shown as preview
+    → window reappears
+
+  Closing the launcher window hides it to the system tray (does NOT quit).
+  Quit via right-click → "Quit Devshot" in the tray menu.
+"""
+
+import sys
+
+from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from devshot.core.screenshot import ScreenshotEngine
+from devshot.ui.overlay import OverlayWindow
+from devshot.ui.tray import TrayManager
+from devshot.utils.hotkey import GlobalHotkeyManager
+
+
+# ── Palette & style helpers ──────────────────────────────────────────────────
+
+_BG       = "#0f0f12"
+_SURFACE  = "#1a1a22"
+_BORDER   = "#252535"
+_ACCENT   = "#C0392B"
+_GREEN    = "#2ecc71"
+_MUTED    = "#555570"
+_TEXT     = "#e8e8f0"
+_SUBTEXT  = "#666680"
+
+_FONT_UI = "Segoe UI"
+
+
+def _btn_style(primary: bool = False) -> str:
+    bg  = _ACCENT if primary else _SURFACE
+    fg  = "#ffffff" if primary else "#aaaacc"
+    hbg = "#a93226" if primary else "#22222e"
+    return (
+        f"QPushButton {{"
+        f"  background:{bg}; color:{fg};"
+        f"  border: 1px solid {'#a93226' if primary else _BORDER};"
+        f"  border-radius: 7px;"
+        f"  font-family:'{_FONT_UI}'; font-size:11px; font-weight:600;"
+        f"  padding: 8px 20px;"
+        f"}}"
+        f"QPushButton:hover {{ background:{hbg}; }}"
+        f"QPushButton:pressed {{ background:{'#922b21' if primary else '#1a1a24'}; }}"
+    )
+
+
+# ── Preview widget ───────────────────────────────────────────────────────────
+
+class PreviewPanel(QLabel):
+    """Shows the last captured region as a scaled thumbnail."""
+
+    _MAX_H = 200
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._reset()
+
+    def _reset(self) -> None:
+        self.setFixedHeight(self._MAX_H)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet(
+            f"background:{_SURFACE}; border:1px solid {_BORDER};"
+            f"border-radius:8px; color:{_MUTED}; font-family:'{_FONT_UI}';"
+            f"font-size:11px;"
+        )
+        self.setText("No capture yet")
+        self.setPixmap(QPixmap())  # clear any previous image
+
+    def show_capture(self, pixmap: QPixmap, rect: QRect) -> None:
+        scaled = pixmap.scaled(
+            self.width() - 16, self._MAX_H - 16,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.setPixmap(scaled)
+        self.setText("")
+        self.setToolTip(f"Captured {rect.width()} × {rect.height()} px")
+
+
+# ── Main launcher window ─────────────────────────────────────────────────────
+
+class LauncherWindow(QWidget):
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._overlay: OverlayWindow | None = None
+        self._last_pixmap: QPixmap | None = None
+        self._tray: TrayManager | None = None
+        self._hotkey: GlobalHotkeyManager | None = None
+        self._setup_ui()
+        self._setup_hotkey()          # in-window fallback shortcut
+        self._setup_tray_and_hotkey() # Stage 3: tray + global hotkey
+
+    # ── UI construction ──────────────────────────────────────────────────
+
+    def _setup_ui(self) -> None:
+        self.setWindowTitle("Devshot")
+        self.setFixedWidth(520)
+        self.setWindowFlags(Qt.WindowType.Window)
+
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(_BG))
+        self.setAutoFillBackground(True)
+        self.setPalette(pal)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(32, 28, 32, 28)
+        root.setSpacing(0)
+
+        # — Header ——————————————————————————————————————————————————————
+        header = QHBoxLayout()
+        header.setSpacing(10)
+
+        dot = QLabel("●")
+        dot.setFont(QFont(_FONT_UI, 18))
+        dot.setStyleSheet(f"color:{_ACCENT};")
+
+        title = QLabel("Devshot")
+        title.setFont(QFont(_FONT_UI, 20, QFont.Weight.Bold))
+        title.setStyleSheet(f"color:{_TEXT}; letter-spacing:1px;")
+
+        badge = QLabel("STAGE 3")
+        badge.setFont(QFont(_FONT_UI, 8, QFont.Weight.Bold))
+        badge.setStyleSheet(
+            f"color:{_ACCENT}; background:#2a0a0a;"
+            f"padding:3px 8px; border-radius:4px; letter-spacing:1px;"
+        )
+        badge.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        header.addWidget(dot)
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(badge)
+        root.addLayout(header)
+        root.addSpacing(4)
+
+        sub = QLabel("Background utility  ·  global hotkey  ·  system tray")
+        sub.setFont(QFont(_FONT_UI, 10))
+        sub.setStyleSheet(f"color:{_SUBTEXT};")
+        root.addWidget(sub)
+        root.addSpacing(22)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color:{_BORDER};")
+        root.addWidget(sep)
+        root.addSpacing(20)
+
+        # — Preview ————————————————————————————————————————————————————
+        self._preview = PreviewPanel()
+        root.addWidget(self._preview)
+        root.addSpacing(16)
+
+        # — Status label ——————————————————————————————————————————————
+        self._status = QLabel("Ready — take your first screenshot")
+        self._status.setFont(QFont(_FONT_UI, 10))
+        self._status.setStyleSheet(f"color:{_MUTED};")
+        self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(self._status)
+        root.addSpacing(20)
+
+        # — Buttons ————————————————————————————————————————————————————
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+
+        self._shot_btn = QPushButton("  Take Screenshot")
+        self._shot_btn.setStyleSheet(_btn_style(primary=True))
+        self._shot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._shot_btn.setFixedHeight(40)
+        self._shot_btn.clicked.connect(self._trigger)
+
+        quit_btn = QPushButton("Quit")
+        quit_btn.setStyleSheet(_btn_style(primary=False))
+        quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        quit_btn.setFixedHeight(40)
+        quit_btn.setFixedWidth(80)
+        quit_btn.clicked.connect(QApplication.instance().quit)
+
+        btn_row.addWidget(self._shot_btn)
+        btn_row.addWidget(quit_btn)
+        root.addLayout(btn_row)
+        root.addSpacing(14)
+
+        # — Hint ————————————————————————————————————————————————————————
+        hint = QLabel("Ctrl+Shift+S works system-wide  ·  closing this window hides to tray")
+        hint.setFont(QFont(_FONT_UI, 8))
+        hint.setStyleSheet(f"color:{_MUTED};")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(hint)
+
+        self.adjustSize()
+
+    def _setup_hotkey(self) -> None:
+        """In-window shortcut — acts as a reliable fallback when the window is focused."""
+        sc = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
+        sc.activated.connect(self._trigger)
+
+    def _setup_tray_and_hotkey(self) -> None:
+        """Stage 3: system tray icon + OS-level global hotkey."""
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        # -- Tray --
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray = TrayManager(parent=self)
+            self._tray.screenshot_triggered.connect(self._trigger)
+
+        # -- Global hotkey --
+        self._hotkey = GlobalHotkeyManager(parent=self)
+        ok = self._hotkey.register()
+        if ok:
+            self._hotkey.activated.connect(self._trigger)
+            self._status.setText("Ready — Ctrl+Shift+S active system-wide")
+        else:
+            self._status.setText("Ready — global hotkey unavailable (use button or tray)")
+
+        # Unregister hotkey cleanly when the application exits
+        QApplication.instance().aboutToQuit.connect(self._hotkey.unregister)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        """Hide to tray instead of quitting (quit via tray → Quit Devshot)."""
+        if self._tray is not None:
+            event.ignore()
+            self.hide()
+            self._tray.notify(
+                "Devshot is running",
+                "Press Ctrl+Shift+S anytime to capture  ·  Right-click tray to quit.",
+            )
+        else:
+            # No system tray — allow normal quit
+            event.accept()
+
+    # ── Screenshot flow ──────────────────────────────────────────────────
+
+    def _trigger(self) -> None:
+        self._shot_btn.setEnabled(False)
+        self._status.setText("Preparing…")
+        self.hide()
+        # Wait for the OS to redraw the desktop without our window
+        QTimer.singleShot(150, self._grab_and_show)
+
+    def _grab_and_show(self) -> None:
+        screen_px = ScreenshotEngine.grab_fullscreen()
+        self._overlay = OverlayWindow(screen_px)
+        self._overlay.region_selected.connect(
+            lambda rect: self._on_captured(screen_px, rect)
+        )
+        self._overlay.cancelled.connect(self._on_cancelled)
+        self._overlay.showFullScreen()
+        self._overlay.activateWindow()
+
+    def _on_captured(self, screen_px: QPixmap, rect: QRect) -> None:
+        cropped = ScreenshotEngine.crop_region(screen_px, rect)
+        self._last_pixmap = cropped
+        self._preview.show_capture(cropped, rect)
+        self._status.setText(
+            f"✓  Captured {rect.width()} × {rect.height()} px"
+            f"  —  clipboard & save coming in Stage 10/11"
+        )
+        self._status.setStyleSheet(f"color:{_GREEN}; font-family:'{_FONT_UI}'; font-size:10px;")
+        self._shot_btn.setEnabled(True)
+        self.show()
+        self.activateWindow()
+
+    def _on_cancelled(self) -> None:
+        self._status.setText("Cancelled")
+        self._status.setStyleSheet(f"color:{_MUTED}; font-family:'{_FONT_UI}'; font-size:10px;")
+        self._shot_btn.setEnabled(True)
+        self.show()
+        self.activateWindow()
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Devshot")
+    app.setApplicationVersion("0.1.0")
+    app.setQuitOnLastWindowClosed(False)  # quit via tray menu only
+
+    win = LauncherWindow()
+    win.show()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
