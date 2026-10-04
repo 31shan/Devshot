@@ -33,6 +33,7 @@ from devshot.core.screenshot import ScreenshotEngine
 from devshot.ui.overlay import OverlayWindow
 from devshot.ui.tray import TrayManager
 from devshot.utils.hotkey import GlobalHotkeyManager
+from devshot.ui.editor import EditorWindow
 
 
 # ── Palette & style helpers ──────────────────────────────────────────────────
@@ -107,6 +108,7 @@ class LauncherWindow(QWidget):
         super().__init__()
         self._overlay: OverlayWindow | None = None
         self._last_pixmap: QPixmap | None = None
+        self._editor: EditorWindow | None = None   # kept alive until replaced
         self._tray: TrayManager | None = None
         self._hotkey: GlobalHotkeyManager | None = None
         self._setup_ui()
@@ -141,7 +143,7 @@ class LauncherWindow(QWidget):
         title.setFont(QFont(_FONT_UI, 20, QFont.Weight.Bold))
         title.setStyleSheet(f"color:{_TEXT}; letter-spacing:1px;")
 
-        badge = QLabel("STAGE 3")
+        badge = QLabel("STAGE 6–7")
         badge.setFont(QFont(_FONT_UI, 8, QFont.Weight.Bold))
         badge.setStyleSheet(
             f"color:{_ACCENT}; background:#2a0a0a;"
@@ -156,7 +158,7 @@ class LauncherWindow(QWidget):
         root.addLayout(header)
         root.addSpacing(4)
 
-        sub = QLabel("Background utility  ·  global hotkey  ·  system tray")
+        sub = QLabel("Capture  ·  Annotate  ·  Copy & Save")
         sub.setFont(QFont(_FONT_UI, 10))
         sub.setStyleSheet(f"color:{_SUBTEXT};")
         root.addWidget(sub)
@@ -273,12 +275,14 @@ class LauncherWindow(QWidget):
     def _on_captured(self, screen_px: QPixmap, rect: QRect) -> None:
         cropped = ScreenshotEngine.crop_region(screen_px, rect)
         self._last_pixmap = cropped
-        self._preview.show_capture(cropped, rect)
+        # Open the annotation editor (keep reference to prevent GC)
+        self._editor = EditorWindow(cropped)
         self._status.setText(
-            f"✓  Captured {rect.width()} × {rect.height()} px"
-            f"  —  clipboard & save coming in Stage 10/11"
+            f"✓  Captured {rect.width()} × {rect.height()} px  —  annotation editor opened"
         )
-        self._status.setStyleSheet(f"color:{_GREEN}; font-family:'{_FONT_UI}'; font-size:10px;")
+        self._status.setStyleSheet(
+            f"color:{_GREEN}; font-family:'{_FONT_UI}'; font-size:10px;"
+        )
         self._shot_btn.setEnabled(True)
         self.show()
         self.activateWindow()

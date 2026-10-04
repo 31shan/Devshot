@@ -98,8 +98,14 @@ class OverlayWindow(QWidget):
         self.setWindowFlags(flags)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        geo = QApplication.primaryScreen().geometry()
+        # Use the primary screen's exact geometry (top-left may not be 0,0
+        # on multi-monitor setups or when the taskbar shifts the work area).
+        screen = QApplication.primaryScreen()
+        geo = screen.geometry()
+        # Move to the screen's absolute top-left so the widget coordinate system
+        # lines up exactly with the pre-grabbed pixmap coordinate system.
         self.setGeometry(geo)
+        self.move(geo.topLeft())
 
     # ── Handle helpers ───────────────────────────────────────────────────
 
