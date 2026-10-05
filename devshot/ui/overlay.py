@@ -1,8 +1,18 @@
-"""Full-screen dimmed overlay for region selection (Stages 1, 2 + HiDPI fix)."""
+"""Full-screen dimmed overlay for region selection (Stages 1, 2 + HiDPI fix).
+
+Keyboard controls (active once a selection exists):
+  Arrow keys (single)           → expand the corresponding edge outward
+  Alt + arrow                   → shrink the corresponding edge inward
+  Two arrows held together      → expand/shrink the matching corner
+  Shift + arrow                 → move the whole selection box
+  Ctrl modifier                 → use _STEP_FAST instead of _STEP_NORMAL
+  Enter                         → confirm selection
+  Esc                           → cancel / close overlay
+"""
 
 import enum
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -14,16 +24,26 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QWidget
 
 
-# ── Constants ────────────────────────────────────────────────────────────────
+# ── Configurable step sizes ───────────────────────────────────────────────────
 
-_DIM_COLOR = QColor(0, 0, 0, 130)          # overlay dim
-_BORDER_COLOR = QColor("#C0392B")          # calm crimson
-_HANDLE_FILL = QColor("#C0392B")
+_STEP_NORMAL: int = 5    # px per timer tick for regular arrow-key movement
+_STEP_FAST: int   = 20   # px per timer tick when Ctrl is held
+
+# How often the repeat-tick fires while keys are held (ms).
+# Lower → smoother/faster feel; raise if you want slower repeat.
+_KEY_REPEAT_MS: int = 16  # ~60 fps
+
+
+# ── Visual constants ──────────────────────────────────────────────────────────
+
+_DIM_COLOR    = QColor(0, 0, 0, 130)
+_BORDER_COLOR = QColor("#C0392B")
+_HANDLE_FILL  = QColor("#C0392B")
 _HANDLE_BORDER = QColor("#ffffff")
-_LABEL_BG = QColor(0, 0, 0, 170)
-_HINT_BG = QColor(0, 0, 0, 150)
-_TEXT_COLOR = QColor("#f0f0f0")
-_HANDLE_SIZE = 9                           # px, square
+_LABEL_BG     = QColor(0, 0, 0, 170)
+_HINT_BG      = QColor(0, 0, 0, 150)
+_TEXT_COLOR   = QColor("#f0f0f0")
+_HANDLE_SIZE  = 9                        # px, square
 
 _HANDLE_KEYS = ["tl", "tc", "tr", "ml", "mr", "bl", "bc", "br"]
 
@@ -38,14 +58,22 @@ _HANDLE_CURSORS = {
     "mr": Qt.CursorShape.SizeHorCursor,
 }
 
+# Arrow keys we care about
+_ARROW_KEYS = {
+    Qt.Key.Key_Left,
+    Qt.Key.Key_Right,
+    Qt.Key.Key_Up,
+    Qt.Key.Key_Down,
+}
+
 
 class _State(enum.Enum):
-    IDLE = "idle"
+    IDLE      = "idle"
     SELECTING = "selecting"
-    SELECTED = "selected"
+    SELECTED  = "selected"
 
 
-# ── Overlay window ───────────────────────────────────────────────────────────
+# ── Overlay window ────────────────────────────────────────────────────────────
 
 class OverlayWindow(QWidget):
     """Full-screen selection overlay.
@@ -56,63 +84,82 @@ class OverlayWindow(QWidget):
     """
 
     region_selected = Signal(QRect)
-    cancelled = Signal()
+    cancelled       = Signal()
 
     def __init__(self, screen_pixmap: QPixmap) -> None:
         super().__init__()
-        self._pixmap = screen_pixmap
-        self._dimmed_bg = self._build_dimmed_bg()  # pre-composited; avoids per-frame double-draw
-        self._state = _State.IDLE
-        self._sel = QRect()          # live selection (may be un-normalised)
-        self._drag_start = QPoint()
+        self._pixmap    = screen_pixmap
+        self._dimmed_bg = self._build_dimmed_bg()
+        self._state     = _State.IDLE
+        self._sel       = QRect()
+        self._drag_start   = QPoint()
         self._active_handle: str | None = None
-        self._drag_origin = QRect()  # snapshot of _sel at drag-start
-        self._setup_window()
+        self._drag_origin  = QRect()
 
-    # ── Setup ────────────────────────────────────────────────────────────
+        # Keyboard state ──────────────────────────────────────────────────────
+        # Set of currently held arrow-key Qt.Key values
+        self._held_keys: set[Qt.Key] = set()
+        # QTimer drives smooth repeat while keys are held
+        self._key_timer = QTimer(self)
+        self._key_timer.setInterval(_KEY_REPEAT_MS)
+        self._key_timer.timeout.connect(self._on_key_tick)
+        # Modifier flags — tracked via keyPress/Release events
+        # Shift = shrink mode  |  Ctrl = move whole box  |  no Alt (clashes with browser)
+        self._ctrl_held  = False
+        self._shift_held = False
+
+        self._setup_window()
+        self._spawn_default_selection()
+
+    # ── Setup ─────────────────────────────────────────────────────────────
 
     def _build_dimmed_bg(self) -> QPixmap:
-        """Pre-render the dimmed full-screen background exactly once.
-
-        Copies the grabbed pixmap (preserving DPR) then paints the dim colour
-        on top in a single offscreen pass.  Every subsequent paintEvent can
-        blit this pre-composited image in one operation instead of two, which
-        eliminates the per-frame composition cost that caused the trembling
-        artefact during resize-handle drags.
-        """
-        bg = self._pixmap.copy()           # copies pixels + devicePixelRatio
+        """Pre-render the dimmed full-screen background exactly once."""
+        bg  = self._pixmap.copy()
         dpr = bg.devicePixelRatio()
-        p = QPainter(bg)
-        # A painter on a high-DPR pixmap works in *logical* coordinates.
-        # Fill the full logical extent so all physical pixels are dimmed.
+        p   = QPainter(bg)
         p.fillRect(0, 0, int(bg.width() / dpr), int(bg.height() / dpr), _DIM_COLOR)
         p.end()
         return bg
 
     def _setup_window(self) -> None:
+        # No Qt.WindowType.Tool here — on Windows that flag explicitly prevents
+        # the window from becoming the foreground window, which would break
+        # keyboard focus entirely.  We hide from the taskbar via a parent
+        # reference or simply accept a brief taskbar entry during capture.
         flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool          # hides from taskbar
         )
         self.setWindowFlags(flags)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        # Use the primary screen's exact geometry (top-left may not be 0,0
-        # on multi-monitor setups or when the taskbar shifts the work area).
         screen = QApplication.primaryScreen()
-        geo = screen.geometry()
-        # Move to the screen's absolute top-left so the widget coordinate system
-        # lines up exactly with the pre-grabbed pixmap coordinate system.
+        geo    = screen.geometry()
         self.setGeometry(geo)
         self.move(geo.topLeft())
 
-    # ── Handle helpers ───────────────────────────────────────────────────
+    def _spawn_default_selection(self) -> None:
+        """Place a default selection (40 % of screen) centred on the overlay.
+
+        This gives the user an immediate target to refine with arrow keys
+        without needing a mouse drag first.
+        """
+        screen = QApplication.primaryScreen()
+        geo    = screen.geometry()
+        w = int(geo.width()  * 0.40)
+        h = int(geo.height() * 0.40)
+        x = (geo.width()  - w) // 2
+        y = (geo.height() - h) // 2
+        self._sel   = QRect(x, y, w, h)
+        self._state = _State.SELECTED
+
+    # ── Handle helpers ────────────────────────────────────────────────────
 
     def _handles(self, rect: QRect) -> dict[str, QRect]:
-        r = rect.normalized()
-        s = _HANDLE_SIZE
-        h = s // 2
+        r  = rect.normalized()
+        s  = _HANDLE_SIZE
+        h  = s // 2
         cx, cy = r.center().x(), r.center().y()
         return {
             "tl": QRect(r.left() - h,  r.top() - h,    s, s),
@@ -136,10 +183,10 @@ class OverlayWindow(QWidget):
     def _inside_sel(self, pos: QPoint) -> bool:
         return self._sel.normalized().contains(pos)
 
-    # ── Resize math ──────────────────────────────────────────────────────
+    # ── Resize math (mouse) ───────────────────────────────────────────────
 
     def _apply_handle_drag(self, handle: str, delta: QPoint) -> None:
-        r = self._drag_origin
+        r  = self._drag_origin
         l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
         dx, dy = delta.x(), delta.y()
         if "l" in handle: l  += dx
@@ -148,7 +195,54 @@ class OverlayWindow(QWidget):
         if "b" in handle: b  += dy
         self._sel = QRect(QPoint(l, t), QPoint(ri, b))
 
-    # ── Mouse events ─────────────────────────────────────────────────────
+    # ── Keyboard resize logic ─────────────────────────────────────────────
+
+    def _on_key_tick(self) -> None:
+        """Called ~60 fps while arrow keys are held; applies one movement step."""
+        if not self._held_keys or self._state != _State.SELECTED:
+            self._key_timer.stop()
+            return
+
+        step = _STEP_FAST if self._ctrl_held and self._shift_held else _STEP_NORMAL
+        left_held  = Qt.Key.Key_Left  in self._held_keys
+        right_held = Qt.Key.Key_Right in self._held_keys
+        up_held    = Qt.Key.Key_Up    in self._held_keys
+        down_held  = Qt.Key.Key_Down  in self._held_keys
+
+        r = self._sel.normalized()
+        l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
+
+        if self._ctrl_held and not self._shift_held:
+            # ── Ctrl alone: move the whole box ─────────────────────────────
+            dx = (-_STEP_NORMAL if left_held else _STEP_NORMAL if right_held else 0)
+            dy = (-_STEP_NORMAL if up_held   else _STEP_NORMAL if down_held  else 0)
+            self._sel = r.translated(dx, dy)
+        elif self._shift_held:
+            # ── Shift: shrink — each arrow moves that edge INWARD ──────────
+            # Shift+←  → left edge goes right  (shrinks left side)
+            # Shift+→  → right edge goes left  (shrinks right side)
+            # Shift+↑  → top edge goes down    (shrinks top)
+            # Shift+↓  → bottom edge goes up   (shrinks bottom)
+            if left_held:  l  += step
+            if right_held: ri -= step
+            if up_held:    t  += step
+            if down_held:  b  -= step
+            # Enforce minimum so selection can't collapse or invert
+            if ri - l < 20: l, ri = (l + ri - 20) // 2, (l + ri + 20) // 2
+            if b  - t < 20: t, b  = (t + b  - 20) // 2, (t + b  + 20) // 2
+            self._sel = QRect(QPoint(l, t), QPoint(ri, b))
+        else:
+            # ── Plain arrows: expand — each arrow moves that edge OUTWARD ──
+            # Diagonal combos (e.g. ↑+←) move the matching corner.
+            if left_held:  l  -= step
+            if right_held: ri += step
+            if up_held:    t  -= step
+            if down_held:  b  += step
+            self._sel = QRect(QPoint(l, t), QPoint(ri, b))
+
+        self.update()
+
+    # ── Mouse events ──────────────────────────────────────────────────────
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -160,17 +254,16 @@ class OverlayWindow(QWidget):
             handle = self._hit_handle(pos)
             if handle:
                 self._active_handle = handle
-                self._drag_origin = self._sel.normalized()
+                self._drag_origin   = self._sel.normalized()
                 return
             if self._inside_sel(pos):
                 self._active_handle = "move"
-                self._drag_origin = self._sel.normalized()
+                self._drag_origin   = self._sel.normalized()
                 return
-            # clicked outside → new selection
             self._active_handle = None
 
         self._state = _State.SELECTING
-        self._sel = QRect(pos, QSize(0, 0))
+        self._sel   = QRect(pos, QSize(0, 0))
         self._active_handle = None
 
     def mouseMoveEvent(self, event) -> None:
@@ -183,7 +276,6 @@ class OverlayWindow(QWidget):
 
         if self._state == _State.SELECTED:
             if self._active_handle is None:
-                # hover: update cursor only
                 h = self._hit_handle(pos)
                 if h:
                     self.setCursor(_HANDLE_CURSORS[h])
@@ -208,63 +300,107 @@ class OverlayWindow(QWidget):
             if r.width() > 4 and r.height() > 4:
                 self._state = _State.SELECTED
             else:
-                self._sel = QRect()
+                self._sel   = QRect()
                 self._state = _State.IDLE
                 self.setCursor(Qt.CursorShape.CrossCursor)
         self._active_handle = None
         self.update()
 
-    # ── Keyboard events ──────────────────────────────────────────────────
+    # ── Keyboard events ───────────────────────────────────────────────────
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
+
+        # Update modifier flags
+        if key == Qt.Key.Key_Control:
+            self._ctrl_held = True
+            return
+        if key == Qt.Key.Key_Shift:
+            self._shift_held = True
+            return
+
+        # Escape / Enter ───────────────────────────────────────────────────
         if key == Qt.Key.Key_Escape:
+            self._key_timer.stop()
+            self._held_keys.clear()
             self.cancelled.emit()
             self.close()
-        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return
+
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self._state == _State.SELECTED and self._sel.isValid():
+                self._key_timer.stop()
+                self._held_keys.clear()
                 self.region_selected.emit(self._sel.normalized())
                 self.close()
+            return
 
-    # ── Paint ────────────────────────────────────────────────────────────
+        # Arrow keys ───────────────────────────────────────────────────────
+        if key in _ARROW_KEYS and self._state == _State.SELECTED:
+            self._held_keys.add(key)
+            # Do NOT fire immediately — wait one timer tick so diagonal
+            # combos (e.g. ↑+←) have time to register both keys before
+            # the first movement step executes.
+            if not self._key_timer.isActive():
+                self._key_timer.start()
+
+    def keyReleaseEvent(self, event) -> None:
+        key = event.key()
+
+        if key == Qt.Key.Key_Control:
+            self._ctrl_held = False
+            return
+        if key == Qt.Key.Key_Shift:
+            self._shift_held = False
+            return
+
+        if key in _ARROW_KEYS:
+            self._held_keys.discard(key)
+            if not self._held_keys:
+                self._key_timer.stop()
+
+    # ── Paint ─────────────────────────────────────────────────────────────
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 1 — pre-composited dimmed background (single blit; no per-frame composition)
+        # 1 — pre-composited dimmed background
         p.drawPixmap(0, 0, self._dimmed_bg)
 
         sel = self._sel.normalized() if self._sel.isValid() else QRect()
 
         if sel.isValid():
-            # 3 — restore crisp image inside selection (remove dim).
-            #     The pixmap lives in *physical* pixels; `sel` is in *logical*
-            #     widget coords.  Multiply by DPR to get the correct source region.
+            # 2 — restore crisp image inside selection (remove dim).
+            #     Use round() not int() for physical pixel mapping.
+            #     int() truncates and accumulates sub-pixel debt, producing
+            #     irregular 1-physical-pixel jumps (the "shakiness").
+            #     round() distributes rounding evenly so motion is smooth.
             dpr = self._pixmap.devicePixelRatio()
             sel_phys = QRect(
-                int(sel.x()     * dpr), int(sel.y()      * dpr),
-                int(sel.width() * dpr), int(sel.height() * dpr),
+                round(sel.x()     * dpr), round(sel.y()      * dpr),
+                round(sel.width() * dpr), round(sel.height() * dpr),
             )
             p.drawPixmap(sel, self._pixmap, sel_phys)
 
-            # 4 — border
+            # 3 — border (drawn 1 px inset so it stays inside the undimmed
+            #     area and never bleeds into the dimmed background).
             pen = QPen(_BORDER_COLOR, 2, Qt.PenStyle.SolidLine)
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(sel)
+            p.drawRect(sel.adjusted(1, 1, -1, -1))
 
-            # 5 — handles (only when selected, not while dragging new)
+            # 4 — handles (only when fully selected)
             if self._state == _State.SELECTED:
                 p.setPen(QPen(_HANDLE_BORDER, 1))
                 p.setBrush(QBrush(_HANDLE_FILL))
                 for hr in self._handles(sel).values():
                     p.drawRect(hr)
 
-            # 6 — dimensions label
+            # 5 — dimensions label
             self._draw_label(p, sel)
 
-        # 7 — bottom hint bar
+        # 6 — bottom hint bar
         self._draw_hints(p)
         p.end()
 
@@ -290,7 +426,10 @@ class OverlayWindow(QWidget):
         if self._state in (_State.IDLE, _State.SELECTING):
             hint = "Drag to select  ·  Esc to cancel"
         else:
-            hint = "↩ Enter to capture  ·  Drag handles to resize  ·  Esc to cancel"
+            hint = (
+                "↩ confirm  ·  Arrows expand  ·  Shift+Arrows shrink  ·  "
+                "diagonal combos = corner  ·  Ctrl = move box  ·  Esc cancel"
+            )
 
         font = QFont("Segoe UI", 9)
         p.setFont(font)

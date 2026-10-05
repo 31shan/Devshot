@@ -22,7 +22,7 @@ class GlobalHotkeyManager(QObject):
 
     activated = Signal()
 
-    _HOTKEY = "ctrl+shift+s"
+    _HOTKEY = "ctrl+alt+s"
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -40,9 +40,9 @@ class GlobalHotkeyManager(QObject):
         if self._registered:
             return True
         try:
-            keyboard.add_hotkey(self._HOTKEY, self._on_hotkey, suppress=False)
+            keyboard.add_hotkey(self._HOTKEY, self._on_hotkey, suppress=True)
             self._registered = True
-            print("[hotkey] Ctrl+Shift+S registered system-wide.")
+            print("[hotkey] Ctrl+Alt+S registered system-wide.")
             return True
         except Exception as exc:
             print(f"[hotkey] Warning — could not register global hotkey: {exc}")
@@ -54,7 +54,7 @@ class GlobalHotkeyManager(QObject):
             return
         try:
             keyboard.remove_hotkey(self._HOTKEY)
-            print("[hotkey] Ctrl+Shift+S unregistered.")
+            print("[hotkey] Ctrl+Alt+S unregistered.")
         except Exception:
             pass
         self._registered = False

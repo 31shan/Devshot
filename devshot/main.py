@@ -21,7 +21,6 @@ from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -143,7 +142,7 @@ class LauncherWindow(QWidget):
         title.setFont(QFont(_FONT_UI, 20, QFont.Weight.Bold))
         title.setStyleSheet(f"color:{_TEXT}; letter-spacing:1px;")
 
-        badge = QLabel("STAGE 6–7")
+        badge = QLabel("v0.1")
         badge.setFont(QFont(_FONT_UI, 8, QFont.Weight.Bold))
         badge.setStyleSheet(
             f"color:{_ACCENT}; background:#2a0a0a;"
@@ -163,12 +162,6 @@ class LauncherWindow(QWidget):
         sub.setStyleSheet(f"color:{_SUBTEXT};")
         root.addWidget(sub)
         root.addSpacing(22)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"color:{_BORDER};")
-        root.addWidget(sep)
-        root.addSpacing(20)
 
         # — Preview ————————————————————————————————————————————————————
         self._preview = PreviewPanel()
@@ -206,7 +199,7 @@ class LauncherWindow(QWidget):
         root.addSpacing(14)
 
         # — Hint ————————————————————————————————————————————————————————
-        hint = QLabel("Ctrl+Shift+S works system-wide  ·  closing this window hides to tray")
+        hint = QLabel("Ctrl+Alt+S works system-wide  ·  closing this window hides to tray")
         hint.setFont(QFont(_FONT_UI, 8))
         hint.setStyleSheet(f"color:{_MUTED};")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -216,7 +209,7 @@ class LauncherWindow(QWidget):
 
     def _setup_hotkey(self) -> None:
         """In-window shortcut — acts as a reliable fallback when the window is focused."""
-        sc = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
+        sc = QShortcut(QKeySequence("Ctrl+Alt+S"), self)
         sc.activated.connect(self._trigger)
 
     def _setup_tray_and_hotkey(self) -> None:
@@ -233,7 +226,7 @@ class LauncherWindow(QWidget):
         ok = self._hotkey.register()
         if ok:
             self._hotkey.activated.connect(self._trigger)
-            self._status.setText("Ready — Ctrl+Shift+S active system-wide")
+            self._status.setText("Ready — Ctrl+Alt+S active system-wide")
         else:
             self._status.setText("Ready — global hotkey unavailable (use button or tray)")
 
@@ -247,7 +240,7 @@ class LauncherWindow(QWidget):
             self.hide()
             self._tray.notify(
                 "Devshot is running",
-                "Press Ctrl+Shift+S anytime to capture  ·  Right-click tray to quit.",
+                "Press Ctrl+Alt+S anytime to capture  ·  Right-click tray to quit.",
             )
         else:
             # No system tray — allow normal quit
@@ -270,7 +263,54 @@ class LauncherWindow(QWidget):
         )
         self._overlay.cancelled.connect(self._on_cancelled)
         self._overlay.showFullScreen()
+        # 80 ms gives Windows time to register the HWND with the desktop
+        # compositor before we attempt to steal foreground focus.
+        QTimer.singleShot(80, self._force_overlay_focus)
+
+    def _force_overlay_focus(self) -> None:
+        """Steal keyboard focus from whatever app currently owns the foreground.
+
+        Windows blocks SetForegroundWindow() when the calling process does not
+        own the foreground.  The solution is AttachThreadInput: we attach our
+        Qt UI thread to the foreground app's UI thread, temporarily inheriting
+        its foreground rights, call SetForegroundWindow, then detach.
+        This is the documented Win32 pattern for this exact problem.
+        """
+        if self._overlay is None:
+            return
+
+        # Qt-level calls (sufficient on Linux/macOS)
+        self._overlay.raise_()
         self._overlay.activateWindow()
+        self._overlay.setFocus()
+
+        # Windows-specific: AttachThreadInput to inherit foreground rights
+        try:
+            import ctypes
+            user32   = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            hwnd = int(self._overlay.winId())
+
+            # Thread ID of whichever app currently owns the foreground
+            fg_hwnd      = user32.GetForegroundWindow()
+            fg_thread_id = user32.GetWindowThreadProcessId(fg_hwnd, None)
+            our_thread_id = kernel32.GetCurrentThreadId()
+
+            # Attach so we inherit the foreground thread's focus permissions
+            if fg_thread_id and fg_thread_id != our_thread_id:
+                user32.AttachThreadInput(fg_thread_id, our_thread_id, True)
+
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+
+            # Detach immediately — don't linger
+            if fg_thread_id and fg_thread_id != our_thread_id:
+                user32.AttachThreadInput(fg_thread_id, our_thread_id, False)
+
+        except Exception:
+            pass  # non-Windows or permission denied — Qt calls above are best-effort
 
     def _on_captured(self, screen_px: QPixmap, rect: QRect) -> None:
         cropped = ScreenshotEngine.crop_region(screen_px, rect)

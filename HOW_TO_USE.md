@@ -1,4 +1,4 @@
-﻿# Devshot — How to Use
+# Devshot — How to Use
 
 > **Quick motto:** `Hotkey → select → annotate → Enter` and you're done.
 
@@ -45,12 +45,12 @@ After triggering, the launcher hides itself for ~150 ms so it does not appear in
 
 ## 3. Selecting a Region
 
-A **full-screen dimmed overlay** appears over your desktop.
+A **full-screen dimmed overlay** appears over your desktop with a **default selection already placed** at the centre (40% of screen size). You can refine it with the mouse or entirely with the keyboard.
 
-### Draw a selection
-Click and drag anywhere to draw a rectangle. A live **W x H** dimension label floats above the selection.
+### Draw a new selection (mouse)
+Click and drag anywhere to draw a rectangle. A live **W × H** dimension label floats above the selection.
 
-### Resize the selection
+### Resize the selection (mouse)
 Eight **resize handles** (corners + midpoints) appear on the selection border. Drag any handle to resize.
 
 | Handle | Cursor |
@@ -58,11 +58,30 @@ Eight **resize handles** (corners + midpoints) appear on the selection border. D
 | Corners (TL, TR, BL, BR) | Diagonal resize arrow |
 | Midpoints (TC, BC, ML, MR) | Vertical / horizontal resize arrow |
 
-### Move the selection
+### Move the selection (mouse)
 Click and drag **inside** the selected area (not on a handle) to reposition it.
 
-### Start a new selection
+### Start a new selection (mouse)
 Click and drag **outside** the selected area to discard the current one and start fresh.
+
+### Keyboard-only controls
+
+No mouse needed — use arrow keys to resize and move the selection:
+
+| Keys held | Action |
+|---|---|
+| `←` | Expand left edge leftward |
+| `→` | Expand right edge rightward |
+| `↑` | Expand top edge upward |
+| `↓` | Expand bottom edge downward |
+| `↑` + `←` | Move top-left corner diagonally |
+| `↑` + `→` | Move top-right corner diagonally |
+| `↓` + `←` | Move bottom-left corner diagonally |
+| `↓` + `→` | Move bottom-right corner diagonally |
+| `Shift` + arrow | Move the **whole box** in that direction |
+| `Ctrl` + any above | Same action but **4× faster** (20 px per tick) |
+
+> Hold keys for smooth continuous movement. Single tap moves by one step (5 px normal, 20 px with Ctrl).
 
 ### Confirm or cancel
 
@@ -293,6 +312,10 @@ A balloon notification confirms when the app hides to tray.
 | Click + drag | Draw new selection |
 | Drag inside selection | Move selection |
 | Drag a handle | Resize selection |
+| `←` / `→` / `↑` / `↓` | Resize that edge outward (5 px/tick) |
+| `↑+←` / `↑+→` / `↓+←` / `↓+→` | Resize that corner diagonally |
+| `Shift` + arrow | Move whole selection box |
+| `Ctrl` + arrow | Same actions, 4× faster (20 px/tick) |
 | `Enter` | Confirm → open editor |
 | `Esc` | Cancel → back to launcher |
 
