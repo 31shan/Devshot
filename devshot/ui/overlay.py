@@ -2,10 +2,10 @@
 
 Keyboard controls (active once a selection exists):
   Arrow keys (single)           → expand the corresponding edge outward
-  Alt + arrow                   → shrink the corresponding edge inward
+  Shift + arrow                 → shrink the corresponding edge inward
   Two arrows held together      → expand/shrink the matching corner
-  Shift + arrow                 → move the whole selection box
-  Ctrl modifier                 → use _STEP_FAST instead of _STEP_NORMAL
+  Ctrl + arrow                  → move the whole selection box
+  Ctrl + Shift + arrow          → shrink using _STEP_FAST instead of _STEP_NORMAL
   Enter                         → confirm selection
   Esc                           → cancel / close overlay
 """
@@ -58,12 +58,18 @@ _HANDLE_CURSORS = {
     "mr": Qt.CursorShape.SizeHorCursor,
 }
 
-# Arrow keys we care about
 _ARROW_KEYS = {
     Qt.Key.Key_Left,
     Qt.Key.Key_Right,
     Qt.Key.Key_Up,
     Qt.Key.Key_Down,
+}
+
+_KEY_NAMES = {
+    Qt.Key.Key_Left: "Left",
+    Qt.Key.Key_Right: "Right",
+    Qt.Key.Key_Up: "Up",
+    Qt.Key.Key_Down: "Down",
 }
 
 
@@ -216,6 +222,9 @@ class OverlayWindow(QWidget):
             # ── Ctrl alone: move the whole box ─────────────────────────────
             dx = (-_STEP_NORMAL if left_held else _STEP_NORMAL if right_held else 0)
             dy = (-_STEP_NORMAL if up_held   else _STEP_NORMAL if down_held  else 0)
+            # Keep the whole box on-screen without changing its size.
+            dx = max(-r.left(), min(dx, self.width()  - 1 - r.right()))
+            dy = max(-r.top(),  min(dy, self.height() - 1 - r.bottom()))
             self._sel = r.translated(dx, dy)
         elif self._shift_held:
             # ── Shift: shrink — each arrow moves that edge INWARD ──────────
@@ -238,6 +247,10 @@ class OverlayWindow(QWidget):
             if right_held: ri += step
             if up_held:    t  -= step
             if down_held:  b  += step
+            # Never let an edge leave the screen.
+            l  = max(0, l);  t = max(0, t)
+            ri = min(self.width()  - 1, ri)
+            b  = min(self.height() - 1, b)
             self._sel = QRect(QPoint(l, t), QPoint(ri, b))
 
         self.update()
@@ -255,22 +268,27 @@ class OverlayWindow(QWidget):
             if handle:
                 self._active_handle = handle
                 self._drag_origin   = self._sel.normalized()
+                print(f"[overlay] Mouse handle grabbed: '{handle}'")
                 return
             if self._inside_sel(pos):
                 self._active_handle = "move"
                 self._drag_origin   = self._sel.normalized()
+                print("[overlay] Mouse move-selection grabbed")
                 return
             self._active_handle = None
 
         self._state = _State.SELECTING
         self._sel   = QRect(pos, QSize(0, 0))
         self._active_handle = None
+        print(f"[overlay] Mouse drag-selection started at ({pos.x()}, {pos.y()})")
 
     def mouseMoveEvent(self, event) -> None:
         pos = event.position().toPoint()
 
         if self._state == _State.SELECTING:
-            self._sel = QRect(self._drag_start, pos)
+            # Always normalize: QRect(p1,p2) is "invalid" when p2 is above/left
+            # of p1, so paintEvent's isValid() guard would hide the drag box.
+            self._sel = QRect(self._drag_start, pos).normalized()
             self.update()
             return
 
@@ -298,11 +316,16 @@ class OverlayWindow(QWidget):
         if self._state == _State.SELECTING:
             r = self._sel.normalized()
             if r.width() > 4 and r.height() > 4:
+                self._sel   = r  # store canonical (non-inverted) rect
                 self._state = _State.SELECTED
+                print(f"[overlay] Mouse selection created: {r.width()}×{r.height()} at ({r.x()}, {r.y()})")
             else:
                 self._sel   = QRect()
                 self._state = _State.IDLE
                 self.setCursor(Qt.CursorShape.CrossCursor)
+                print("[overlay] Selection cancelled (drag too small)")
+        elif self._active_handle:
+            print(f"[overlay] Mouse resize complete: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
         self._active_handle = None
         self.update()
 
@@ -314,13 +337,16 @@ class OverlayWindow(QWidget):
         # Update modifier flags
         if key == Qt.Key.Key_Control:
             self._ctrl_held = True
+            print("[keyboard] Ctrl pressed (fast / move modifier)")
             return
         if key == Qt.Key.Key_Shift:
             self._shift_held = True
+            print("[keyboard] Shift pressed (shrink modifier)")
             return
 
         # Escape / Enter ───────────────────────────────────────────────────
         if key == Qt.Key.Key_Escape:
+            print("[keyboard] Esc pressed — cancelling overlay")
             self._key_timer.stop()
             self._held_keys.clear()
             self.cancelled.emit()
@@ -329,6 +355,7 @@ class OverlayWindow(QWidget):
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self._state == _State.SELECTED and self._sel.isValid():
+                print(f"[keyboard] Enter pressed — confirming selection: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
                 self._key_timer.stop()
                 self._held_keys.clear()
                 self.region_selected.emit(self._sel.normalized())
@@ -338,6 +365,9 @@ class OverlayWindow(QWidget):
         # Arrow keys ───────────────────────────────────────────────────────
         if key in _ARROW_KEYS and self._state == _State.SELECTED:
             self._held_keys.add(key)
+            k_names = "+".join(_KEY_NAMES.get(k, "?") for k in self._held_keys)
+            mode = "move" if (self._ctrl_held and not self._shift_held) else "shrink" if self._shift_held else "expand"
+            print(f"[keyboard] Arrow active: {k_names} (mode: {mode})")
             # Do NOT fire immediately — wait one timer tick so diagonal
             # combos (e.g. ↑+←) have time to register both keys before
             # the first movement step executes.
@@ -358,6 +388,7 @@ class OverlayWindow(QWidget):
             self._held_keys.discard(key)
             if not self._held_keys:
                 self._key_timer.stop()
+                print(f"[keyboard] Keys released — final selection: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
 
     # ── Paint ─────────────────────────────────────────────────────────────
 
@@ -372,23 +403,20 @@ class OverlayWindow(QWidget):
 
         if sel.isValid():
             # 2 — restore crisp image inside selection (remove dim).
-            #     Use round() not int() for physical pixel mapping.
-            #     int() truncates and accumulates sub-pixel debt, producing
-            #     irregular 1-physical-pixel jumps (the "shakiness").
-            #     round() distributes rounding evenly so motion is smooth.
-            dpr = self._pixmap.devicePixelRatio()
-            sel_phys = QRect(
-                round(sel.x()     * dpr), round(sel.y()      * dpr),
-                round(sel.width() * dpr), round(sel.height() * dpr),
-            )
-            p.drawPixmap(sel, self._pixmap, sel_phys)
+            #     To eliminate ALL shakiness/shimmering under display scaling (DPR),
+            #     we draw the static full-screen pixmap at (0, 0) clipped to `sel`.
+            #     This guarantees 1:1 physical pixel alignment with zero resampling,
+            #     zero subpixel rounding debt, and completely motionless underlying pixels.
+            p.save()
+            p.setClipRect(sel)
+            p.drawPixmap(0, 0, self._pixmap)
+            p.restore()
 
-            # 3 — border (drawn 1 px inset so it stays inside the undimmed
-            #     area and never bleeds into the dimmed background).
+            # 3 — border
             pen = QPen(_BORDER_COLOR, 2, Qt.PenStyle.SolidLine)
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(sel.adjusted(1, 1, -1, -1))
+            p.drawRect(sel)
 
             # 4 — handles (only when fully selected)
             if self._state == _State.SELECTED:

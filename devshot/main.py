@@ -249,6 +249,7 @@ class LauncherWindow(QWidget):
     # ── Screenshot flow ──────────────────────────────────────────────────
 
     def _trigger(self) -> None:
+        print("[capture] Triggered — hiding launcher window...")
         self._shot_btn.setEnabled(False)
         self._status.setText("Preparing…")
         self.hide()
@@ -257,12 +258,15 @@ class LauncherWindow(QWidget):
 
     def _grab_and_show(self) -> None:
         screen_px = ScreenshotEngine.grab_fullscreen()
+        dpr = screen_px.devicePixelRatio()
+        print(f"[capture] Fullscreen grabbed: {screen_px.width()}×{screen_px.height()} physical px (DPR: {dpr:.2f})")
         self._overlay = OverlayWindow(screen_px)
         self._overlay.region_selected.connect(
             lambda rect: self._on_captured(screen_px, rect)
         )
         self._overlay.cancelled.connect(self._on_cancelled)
         self._overlay.showFullScreen()
+        print("[overlay] Overlay window shown full-screen, scheduling focus acquisition...")
         # 80 ms gives Windows time to register the HWND with the desktop
         # compositor before we attempt to steal foreground focus.
         QTimer.singleShot(80, self._force_overlay_focus)
@@ -309,14 +313,17 @@ class LauncherWindow(QWidget):
             if fg_thread_id and fg_thread_id != our_thread_id:
                 user32.AttachThreadInput(fg_thread_id, our_thread_id, False)
 
-        except Exception:
-            pass  # non-Windows or permission denied — Qt calls above are best-effort
+            print(f"[focus] Foreground focus acquired (overlay HWND: {hwnd:#x}, active: {self._overlay.isActiveWindow()}, focus: {self._overlay.hasFocus()})")
+        except Exception as exc:
+            print(f"[focus] Warning during Win32 focus steal: {exc}")
 
     def _on_captured(self, screen_px: QPixmap, rect: QRect) -> None:
+        print(f"[capture] Region confirmed: {rect.width()}×{rect.height()} at ({rect.x()}, {rect.y()})")
         cropped = ScreenshotEngine.crop_region(screen_px, rect)
         self._last_pixmap = cropped
         # Open the annotation editor (keep reference to prevent GC)
         self._editor = EditorWindow(cropped)
+        print("[editor] Annotation editor opened")
         self._status.setText(
             f"✓  Captured {rect.width()} × {rect.height()} px  —  annotation editor opened"
         )
@@ -324,10 +331,18 @@ class LauncherWindow(QWidget):
             f"color:{_GREEN}; font-family:'{_FONT_UI}'; font-size:10px;"
         )
         self._shot_btn.setEnabled(True)
+        # Keep the launcher HIDDEN while the editor is open — showing it here
+        # would bring it on top of (or behind) the editor window, causing confusion.
+        # Instead, reveal the launcher only after the editor is closed.
+        self._editor.destroyed.connect(self._on_editor_closed)
+
+    def _on_editor_closed(self) -> None:
+        """Called when the EditorWindow is destroyed — restore the launcher."""
         self.show()
         self.activateWindow()
 
     def _on_cancelled(self) -> None:
+        print("[capture] Capture cancelled by user — returning to launcher")
         self._status.setText("Cancelled")
         self._status.setStyleSheet(f"color:{_MUTED}; font-family:'{_FONT_UI}'; font-size:10px;")
         self._shot_btn.setEnabled(True)

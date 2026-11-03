@@ -1,10 +1,10 @@
-﻿# Devshot
+# Devshot
 
 > A keyboard-first screenshot and annotation utility built for developers.
 
 **The core workflow:**
 ```
-Ctrl+Shift+S  →  select area  →  annotate  →  Enter
+Ctrl+Alt+S  →  select area  →  annotate  →  Enter
 ```
 Done. Screenshot is on your clipboard and saved to `~/devshots/`.
 
@@ -14,7 +14,7 @@ Done. Screenshot is on your clipboard and saved to `~/devshots/`.
 
 | Feature | Status |
 |---|---|
-| Global hotkey (`Ctrl+Shift+S`) | ✅ |
+| Global hotkey (`Ctrl+Alt+S`) | ✅ |
 | System tray — hides, stays running | ✅ |
 | Region selection with 8 resize handles | ✅ |
 | Annotation editor (maximised) | ✅ |

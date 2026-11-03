@@ -1,4 +1,4 @@
-# Devshot — How to Use
+﻿# Devshot — How to Use
 
 > **Quick motto:** `Hotkey → select → annotate → Enter` and you're done.
 
@@ -9,7 +9,7 @@
 1. [Starting Devshot](#1-starting-devshot)
 2. [Taking a Screenshot](#2-taking-a-screenshot)
 3. [Selecting a Region](#3-selecting-a-region)
-4. [Annotation Editor — Overview](#4-annotation-editor--overview)
+4. [Annotation Editor — Overview](#4-annotation-editor--overview)~
 5. [Drawing Tools](#5-drawing-tools)
 6. [Selecting, Moving, Resizing & Deleting Objects](#6-selecting-moving-resizing--deleting-objects)
 7. [Saving & Copying](#7-saving--copying)
@@ -22,7 +22,11 @@
 
 ```powershell
 # From the project root, with the venv active
-.\venv\Scripts\python -m devshot
+venv/Scripts/Activate.ps1
+python -m devshot
+
+# or
+# .\venv\Scripts\python -m devshot
 ```
 
 A small **launcher window** appears. You can close it — the app stays alive in the **system tray** (bottom-right of the taskbar). To quit completely, right-click the tray icon → **Quit Devshot**.
@@ -35,7 +39,7 @@ You can trigger a screenshot three ways:
 
 | Method | How |
 |---|---|
-| **Global hotkey** | `Ctrl + Shift + S` — works from *any* app, even while Devshot is hidden |
+| **Global hotkey** | `Ctrl + Alt + S` — works from *any* app, even while Devshot is hidden |
 | **Tray icon** | Single-click the crimson dot in the system tray |
 | **Launcher button** | Click **Take Screenshot** in the launcher window |
 
@@ -78,10 +82,11 @@ No mouse needed — use arrow keys to resize and move the selection:
 | `↑` + `→` | Move top-right corner diagonally |
 | `↓` + `←` | Move bottom-left corner diagonally |
 | `↓` + `→` | Move bottom-right corner diagonally |
-| `Shift` + arrow | Move the **whole box** in that direction |
-| `Ctrl` + any above | Same action but **4× faster** (20 px per tick) |
+| `Shift` + arrow | **Shrink** that edge inward (`Shift`+`↑`+`←` shrinks the top-left corner) |
+| `Ctrl` + arrow | Move the **whole box** in that direction |
+| `Ctrl` + `Shift` + arrow | **Fast shrink** (20 px per tick instead of 5) |
 
-> Hold keys for smooth continuous movement. Single tap moves by one step (5 px normal, 20 px with Ctrl).
+> Hold keys for smooth continuous movement. Expanding stops at the screen edge. Shrinking stops at a 20 px minimum.
 
 ### Confirm or cancel
 

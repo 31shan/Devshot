@@ -64,4 +64,5 @@ class GlobalHotkeyManager(QObject):
     def _on_hotkey(self) -> None:
         # Runs in the keyboard library's background thread.
         # Qt's signal machinery auto-queues this to the main thread.
+        print(f"[hotkey] Global hotkey {self._HOTKEY} pressed → activating capture")
         self.activated.emit()

@@ -64,8 +64,41 @@ class EditorWindow(QWidget):
         self._setup_ui()
         self._setup_shortcuts()
         self.showMaximized()
+        # Force keyboard focus to the canvas after the window is fully shown.
+        # `setFocus()` in _setup_ui() fires before the OS registers the window,
+        # so Windows can silently redirect focus elsewhere during show().  A short
+        # timer re-applies focus once the compositor has settled.
+        QTimer.singleShot(80, self._force_canvas_focus)
 
     # ── Window & UI setup ─────────────────────────────────────────────────
+
+    def _force_canvas_focus(self) -> None:
+        """Steal keyboard focus for the editor and direct it to the canvas.
+
+        Needed because Windows can silently redirect focus to the previously-
+        active window during showMaximized().  Uses AttachThreadInput — the
+        same approach as the overlay focus-steal in main.py.
+        """
+        self.activateWindow()
+        self._canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+
+        try:
+            import ctypes
+            user32    = ctypes.windll.user32
+            kernel32  = ctypes.windll.kernel32
+            hwnd = int(self.winId())
+            fg_hwnd      = user32.GetForegroundWindow()
+            fg_thread_id = user32.GetWindowThreadProcessId(fg_hwnd, None)
+            our_thread_id = kernel32.GetCurrentThreadId()
+            if fg_thread_id and fg_thread_id != our_thread_id:
+                user32.AttachThreadInput(fg_thread_id, our_thread_id, True)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            if fg_thread_id and fg_thread_id != our_thread_id:
+                user32.AttachThreadInput(fg_thread_id, our_thread_id, False)
+            print("[editor] Focus forced to editor canvas.")
+        except Exception as exc:
+            print(f"[editor] Warning during focus steal: {exc}")
 
     def _setup_window(self) -> None:
         dpr = self._pixmap.devicePixelRatio()
@@ -230,19 +263,19 @@ class EditorWindow(QWidget):
         self._copy_to_clipboard(px)
         path = self._save_to_file(px)
         self._show_toast(f"✔ Copied & saved → {path.name}")
-        QTimer.singleShot(1600, self.close)
+        QTimer.singleShot(350, self.close)
 
     def _action_copy_close(self) -> None:
         px = self._render()
         self._copy_to_clipboard(px)
         self._show_toast("✔ Copied to clipboard")
-        QTimer.singleShot(1600, self.close)
+        QTimer.singleShot(350, self.close)
 
     def _action_save_close(self) -> None:
         px   = self._render()
         path = self._save_to_file(px)
         self._show_toast(f"✔ Saved → {path.name}")
-        QTimer.singleShot(1600, self.close)
+        QTimer.singleShot(350, self.close)
 
     def _action_copy(self) -> None:
         """Copy to clipboard but keep the editor open."""
