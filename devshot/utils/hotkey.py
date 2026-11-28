@@ -13,12 +13,13 @@ Usage:
     mgr.unregister() # call before exit (or connect to app.aboutToQuit)
 """
 
-import keyboard
+import sys
+import time
 from PySide6.QtCore import QObject, Signal
 
 
 class GlobalHotkeyManager(QObject):
-    """Registers Ctrl+Shift+S OS-wide and emits `activated` on the Qt thread."""
+    """Windows hotkey; Linux uses a desktop shortcut invoking --capture."""
 
     activated = Signal()
 
@@ -27,6 +28,7 @@ class GlobalHotkeyManager(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._registered = False
+        self._last_activation = 0.0
 
     # ── Public API ───────────────────────────────────────────────────────
 
@@ -34,12 +36,15 @@ class GlobalHotkeyManager(QObject):
         """Attempt to register the global hotkey.
 
         Returns True on success, False if the OS/permissions denied it.
-        (On Linux, the `keyboard` lib may need the user to be in the
-        `input` group or be run with elevated privileges.)
+        Linux returns False without starting a listener; use a desktop shortcut.
         """
         if self._registered:
             return True
+        if sys.platform != "win32":
+            return False
         try:
+            import keyboard
+
             keyboard.add_hotkey(self._HOTKEY, self._on_hotkey, suppress=True)
             self._registered = True
             print("[hotkey] Ctrl+Alt+S registered system-wide.")
@@ -53,6 +58,8 @@ class GlobalHotkeyManager(QObject):
         if not self._registered:
             return
         try:
+            import keyboard
+
             keyboard.remove_hotkey(self._HOTKEY)
             print("[hotkey] Ctrl+Alt+S unregistered.")
         except Exception:
@@ -64,5 +71,8 @@ class GlobalHotkeyManager(QObject):
     def _on_hotkey(self) -> None:
         # Runs in the keyboard library's background thread.
         # Qt's signal machinery auto-queues this to the main thread.
-        print(f"[hotkey] Global hotkey {self._HOTKEY} pressed → activating capture")
+        now = time.monotonic()
+        if now - self._last_activation < 0.3:
+            return
+        self._last_activation = now
         self.activated.emit()

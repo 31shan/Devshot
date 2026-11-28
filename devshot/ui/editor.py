@@ -23,7 +23,7 @@ then ignores it to bubble up to EditorWindow.keyPressEvent → close.
 
 from __future__ import annotations
 
-import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -45,14 +45,12 @@ from PySide6.QtWidgets import (
 
 from devshot.ui.canvas import AnnotationCanvas
 from devshot.ui.toolbar import AnnotationToolbar
+from devshot.core.export import save_png
+from devshot.utils.focus import activate_window
 
 
 _BG      = "#0f0f12"
 _FONT_UI = "Segoe UI"
-
-# Last saved path (module-level so markdown copy can reference it)
-_last_saved_path: Path | None = None
-
 
 class EditorWindow(QWidget):
     """Full annotation editor: screenshot → annotate → copy / save."""
@@ -60,6 +58,10 @@ class EditorWindow(QWidget):
     def __init__(self, pixmap: QPixmap) -> None:
         super().__init__()
         self._pixmap = pixmap
+        self._saved_path: Path | None = None
+        self._saved_digest: bytes | None = None
+        self._closing = False
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._setup_window()
         self._setup_ui()
         self._setup_shortcuts()
@@ -68,7 +70,10 @@ class EditorWindow(QWidget):
         # `setFocus()` in _setup_ui() fires before the OS registers the window,
         # so Windows can silently redirect focus elsewhere during show().  A short
         # timer re-applies focus once the compositor has settled.
-        QTimer.singleShot(80, self._force_canvas_focus)
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setSingleShot(True)
+        self._focus_timer.timeout.connect(self._force_canvas_focus)
+        self._focus_timer.start(80)
 
     # ── Window & UI setup ─────────────────────────────────────────────────
 
@@ -79,26 +84,7 @@ class EditorWindow(QWidget):
         active window during showMaximized().  Uses AttachThreadInput — the
         same approach as the overlay focus-steal in main.py.
         """
-        self.activateWindow()
-        self._canvas.setFocus(Qt.FocusReason.OtherFocusReason)
-
-        try:
-            import ctypes
-            user32    = ctypes.windll.user32
-            kernel32  = ctypes.windll.kernel32
-            hwnd = int(self.winId())
-            fg_hwnd      = user32.GetForegroundWindow()
-            fg_thread_id = user32.GetWindowThreadProcessId(fg_hwnd, None)
-            our_thread_id = kernel32.GetCurrentThreadId()
-            if fg_thread_id and fg_thread_id != our_thread_id:
-                user32.AttachThreadInput(fg_thread_id, our_thread_id, True)
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            if fg_thread_id and fg_thread_id != our_thread_id:
-                user32.AttachThreadInput(fg_thread_id, our_thread_id, False)
-            print("[editor] Focus forced to editor canvas.")
-        except Exception as exc:
-            print(f"[editor] Warning during focus steal: {exc}")
+        activate_window(self, self._canvas)
 
     def _setup_window(self) -> None:
         dpr = self._pixmap.devicePixelRatio()
@@ -175,6 +161,9 @@ class EditorWindow(QWidget):
         QShortcut(QKeySequence("Ctrl+Shift+C"), self).activated.connect(
             self._action_markdown_copy
         )
+        QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._canvas.undo)
+        for seq in ("Ctrl+Y", "Ctrl+Shift+Z"):
+            QShortcut(QKeySequence(seq), self).activated.connect(self._canvas.redo)
 
         # Keep references so we can enable/disable them (Gotcha #8)
         self._enter_shortcuts: list[QShortcut] = []
@@ -212,6 +201,10 @@ class EditorWindow(QWidget):
         """Enable/disable Enter shortcuts so typing text doesn't save+close."""
         for sc in self._enter_shortcuts:
             sc.setEnabled(not active)
+        # Let the inline editor own copy/save/undo keys while typing.
+        for sc in self.findChildren(QShortcut):
+            if sc not in self._enter_shortcuts:
+                sc.setEnabled(not active)
 
     # ── Toolbar output button handler ─────────────────────────────────────
 
@@ -244,38 +237,47 @@ class EditorWindow(QWidget):
         print("[editor] Copied to clipboard.")
 
     def _save_to_file(self, px: QPixmap) -> Path:
-        """Save PNG to ~/devshots/YYYY-MM-DD_HH-MM-SS.png, return path."""
-        global _last_saved_path
-        folder = Path.home() / "devshots"
-        folder.mkdir(parents=True, exist_ok=True)
-        ts   = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        path = folder / f"{ts}.png"
-        # Save at physical pixel resolution (DPR > 1 → higher quality PNG)
-        px.save(str(path))
-        _last_saved_path = path
-        print(f"[editor] Saved → {path}")
+        """Save a PNG or reuse the last file if the rendered pixels match."""
+        image = px.toImage()
+        digest = sha256(image.constBits()).digest() if not image.isNull() else None
+        if self._saved_path and self._saved_path.exists() and digest == self._saved_digest:
+            return self._saved_path
+        path = save_png(px)
+        self._saved_path = path
+        self._saved_digest = digest
+        print(f"[editor] Saved: {str(path).encode('ascii', errors='backslashreplace').decode()}")
         return path
 
     # ── Action slots ──────────────────────────────────────────────────────
 
     def _action_copy_save_close(self) -> None:
+        if self._closing:
+            return
         px   = self._render()
         self._copy_to_clipboard(px)
-        path = self._save_to_file(px)
+        path = self._try_save(px)
+        if path is None:
+            return
         self._show_toast(f"✔ Copied & saved → {path.name}")
-        QTimer.singleShot(350, self.close)
+        self._close_after_action()
 
     def _action_copy_close(self) -> None:
+        if self._closing:
+            return
         px = self._render()
         self._copy_to_clipboard(px)
         self._show_toast("✔ Copied to clipboard")
-        QTimer.singleShot(350, self.close)
+        self._close_after_action()
 
     def _action_save_close(self) -> None:
+        if self._closing:
+            return
         px   = self._render()
-        path = self._save_to_file(px)
+        path = self._try_save(px)
+        if path is None:
+            return
         self._show_toast(f"✔ Saved → {path.name}")
-        QTimer.singleShot(350, self.close)
+        self._close_after_action()
 
     def _action_copy(self) -> None:
         """Copy to clipboard but keep the editor open."""
@@ -285,13 +287,27 @@ class EditorWindow(QWidget):
 
     def _action_markdown_copy(self) -> None:
         """Stage 12: copy Markdown image link  (Ctrl+Shift+C)."""
-        # Prefer the most recent saved path; if none, save now
-        if _last_saved_path and _last_saved_path.exists():
-            path = _last_saved_path
-        else:
-            px   = self._render()
-            path = self._save_to_file(px)
-        md = f"![screenshot]({path.as_posix()})"
+        path = self._try_save(self._render())
+        if path is None:
+            return
+        # Escape spaces/parentheses in local links. This does not upload images.
+        md = f"![screenshot]({path.resolve().as_uri()})"
         QApplication.clipboard().setText(md)
         print(f"[editor] Markdown copied: {md}")
         self._show_toast("✔ Markdown link copied to clipboard")
+
+    def _try_save(self, px: QPixmap) -> Path | None:
+        try:
+            return self._save_to_file(px)
+        except OSError as exc:
+            self._show_toast(f"Save failed: {exc}", ms=6000)
+            return None
+
+    def _close_after_action(self) -> None:
+        self._closing = True
+        self._canvas.setEnabled(False)
+        self._toolbar.setEnabled(False)
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.timeout.connect(self.close)
+        self._close_timer.start(350)

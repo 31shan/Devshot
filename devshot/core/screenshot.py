@@ -20,8 +20,6 @@ Coordinate contract
   we multiply by DPR to address physical pixels before calling pixmap.copy().
 """
 
-import sys
-
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QApplication
@@ -38,23 +36,31 @@ def _grab_with_mss() -> QPixmap | None:
     """
     try:
         import mss
-        import mss.tools
-        from PIL import Image
 
-        with mss.MSS() as sct:
-            # monitor index 1 = primary monitor (0 is the combined virtual screen)
-            monitor = sct.monitors[1]
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            raise RuntimeError("No screen is available.")
+        dpr = screen.devicePixelRatio()
+        geometry = screen.geometry()
+        with mss.mss() as sct:
+            # MSS enumeration order need not match Qt's primary screen.
+            candidates = [m for m in sct.monitors[1:] if
+                          abs(m["width"] - geometry.width() * dpr) <= 1 and
+                          abs(m["height"] - geometry.height() * dpr) <= 1]
+            positioned = [m for m in candidates if
+                          m["left"] == geometry.x() and m["top"] == geometry.y()]
+            if len(positioned) == 1:
+                monitor = positioned[0]
+            elif len(candidates) == 1:
+                monitor = candidates[0]
+            else:
+                return None  # Qt can identify the primary monitor unambiguously.
             shot = sct.grab(monitor)
 
-        # shot.rgb is raw bytes; mss gives BGRA, so convert via PIL
-        img = Image.frombytes("RGB", shot.size, shot.rgb)
-        img = img.convert("RGBA")
-        data = img.tobytes("raw", "BGRA")
-        qimg = QImage(data, img.width, img.height, QImage.Format.Format_ARGB32)
-        # Keep data alive while QImage references it
-        qimg._data_ref = data  # type: ignore[attr-defined]
-
-        px = QPixmap.fromImage(qimg)
+        # MSS supplies BGRx. Convert to owned, opaque Qt pixels since the
+        # fourth byte can contain an invalid alpha value.
+        image = QImage(shot.raw, shot.width, shot.height, QImage.Format.Format_ARGB32)
+        px = QPixmap.fromImage(image.convertToFormat(QImage.Format.Format_RGB32))
 
         # Stamp DPR so Qt maps physical→logical correctly for the overlay
         screen = QApplication.primaryScreen()
@@ -97,7 +103,11 @@ class ScreenshotEngine:
 
         # Qt fallback (when mss is not installed)
         screen = QApplication.primaryScreen()
+        if screen is None:
+            raise RuntimeError("No desktop screen is available.")
         px = screen.grabWindow(0)
+        if px.isNull():
+            raise RuntimeError("Screen capture was denied or is unavailable in this session.")
         px.setDevicePixelRatio(screen.devicePixelRatio())
         dpr = screen.devicePixelRatio()
         print(f"[screenshot] Qt grab: {px.width()}x{px.height()} physical px (DPR: {dpr:.2f})")
@@ -117,6 +127,9 @@ class ScreenshotEngine:
             int(rect.x()      * dpr), int(rect.y()      * dpr),
             int(rect.width()  * dpr), int(rect.height() * dpr),
         )
+        phys = phys.intersected(QRect(0, 0, pixmap.width(), pixmap.height()))
+        if phys.isEmpty():
+            raise ValueError("The capture region is outside the screen.")
         cropped = pixmap.copy(phys)
         cropped.setDevicePixelRatio(dpr)
         return cropped

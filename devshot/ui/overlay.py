@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QRegion,
 )
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -95,11 +96,11 @@ class OverlayWindow(QWidget):
     def __init__(self, screen_pixmap: QPixmap) -> None:
         super().__init__()
         self._pixmap    = screen_pixmap
-        self._dimmed_bg = self._build_dimmed_bg()
         self._state     = _State.IDLE
         self._sel       = QRect()
         self._drag_start   = QPoint()
         self._active_handle: str | None = None
+        self._completed = False
         self._drag_origin  = QRect()
 
         # Keyboard state ──────────────────────────────────────────────────────
@@ -119,15 +120,6 @@ class OverlayWindow(QWidget):
 
     # ── Setup ─────────────────────────────────────────────────────────────
 
-    def _build_dimmed_bg(self) -> QPixmap:
-        """Pre-render the dimmed full-screen background exactly once."""
-        bg  = self._pixmap.copy()
-        dpr = bg.devicePixelRatio()
-        p   = QPainter(bg)
-        p.fillRect(0, 0, int(bg.width() / dpr), int(bg.height() / dpr), _DIM_COLOR)
-        p.end()
-        return bg
-
     def _setup_window(self) -> None:
         # No Qt.WindowType.Tool here — on Windows that flag explicitly prevents
         # the window from becoming the foreground window, which would break
@@ -138,6 +130,8 @@ class OverlayWindow(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         screen = QApplication.primaryScreen()
@@ -199,7 +193,7 @@ class OverlayWindow(QWidget):
         if "r" in handle: ri += dx
         if "t" in handle: t  += dy
         if "b" in handle: b  += dy
-        self._sel = QRect(QPoint(l, t), QPoint(ri, b))
+        self._sel = QRect(QPoint(l, t), QPoint(ri, b)).normalized().intersected(self.rect())
 
     # ── Keyboard resize logic ─────────────────────────────────────────────
 
@@ -305,7 +299,10 @@ class OverlayWindow(QWidget):
 
             delta = pos - self._drag_start
             if self._active_handle == "move":
-                self._sel = self._drag_origin.translated(delta)
+                origin = self._drag_origin
+                dx = max(-origin.left(), min(delta.x(), self.width() - 1 - origin.right()))
+                dy = max(-origin.top(), min(delta.y(), self.height() - 1 - origin.bottom()))
+                self._sel = origin.translated(dx, dy)
             else:
                 self._apply_handle_drag(self._active_handle, delta)
             self.update()
@@ -332,6 +329,8 @@ class OverlayWindow(QWidget):
     # ── Keyboard events ───────────────────────────────────────────────────
 
     def keyPressEvent(self, event) -> None:
+        if event.isAutoRepeat():
+            return  # Our timer owns key repeat, including X11 synthetic repeats.
         key = event.key()
 
         # Update modifier flags
@@ -349,7 +348,6 @@ class OverlayWindow(QWidget):
             print("[keyboard] Esc pressed — cancelling overlay")
             self._key_timer.stop()
             self._held_keys.clear()
-            self.cancelled.emit()
             self.close()
             return
 
@@ -358,12 +356,16 @@ class OverlayWindow(QWidget):
                 print(f"[keyboard] Enter pressed — confirming selection: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
                 self._key_timer.stop()
                 self._held_keys.clear()
+                self._completed = True
+                self.hide()
                 self.region_selected.emit(self._sel.normalized())
                 self.close()
             return
 
         # Arrow keys ───────────────────────────────────────────────────────
         if key in _ARROW_KEYS and self._state == _State.SELECTED:
+            self._ctrl_held = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self._shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self._held_keys.add(key)
             k_names = "+".join(_KEY_NAMES.get(k, "?") for k in self._held_keys)
             mode = "move" if (self._ctrl_held and not self._shift_held) else "shrink" if self._shift_held else "expand"
@@ -375,6 +377,8 @@ class OverlayWindow(QWidget):
                 self._key_timer.start()
 
     def keyReleaseEvent(self, event) -> None:
+        if event.isAutoRepeat():
+            return
         key = event.key()
 
         if key == Qt.Key.Key_Control:
@@ -390,45 +394,49 @@ class OverlayWindow(QWidget):
                 self._key_timer.stop()
                 print(f"[keyboard] Keys released — final selection: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
 
+    def focusOutEvent(self, event) -> None:
+        self._key_timer.stop()
+        self._held_keys.clear()
+        self._ctrl_held = self._shift_held = False
+        super().focusOutEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._key_timer.stop()
+        if not self._completed:
+            self._completed = True
+            self.cancelled.emit()
+        event.accept()
+
     # ── Paint ─────────────────────────────────────────────────────────────
 
     def paintEvent(self, _) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 1 — pre-composited dimmed background
-        p.drawPixmap(0, 0, self._dimmed_bg)
-
         sel = self._sel.normalized() if self._sel.isValid() else QRect()
+        # Keep the frozen image aligned to the widget origin on every repaint.
+        p.drawPixmap(0, 0, self._pixmap)
+        p.save()
+        p.setClipRegion(QRegion(self.rect()).subtracted(QRegion(sel)))
+        p.fillRect(self.rect(), _DIM_COLOR)
+        p.restore()
 
         if sel.isValid():
-            # 2 — restore crisp image inside selection (remove dim).
-            #     To eliminate ALL shakiness/shimmering under display scaling (DPR),
-            #     we draw the static full-screen pixmap at (0, 0) clipped to `sel`.
-            #     This guarantees 1:1 physical pixel alignment with zero resampling,
-            #     zero subpixel rounding debt, and completely motionless underlying pixels.
-            p.save()
-            p.setClipRect(sel)
-            p.drawPixmap(0, 0, self._pixmap)
-            p.restore()
-
-            # 3 — border
+            # Selection border
             pen = QPen(_BORDER_COLOR, 2, Qt.PenStyle.SolidLine)
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(sel)
 
-            # 4 — handles (only when fully selected)
+            # Handles (only when fully selected)
             if self._state == _State.SELECTED:
                 p.setPen(QPen(_HANDLE_BORDER, 1))
                 p.setBrush(QBrush(_HANDLE_FILL))
                 for hr in self._handles(sel).values():
                     p.drawRect(hr)
 
-            # 5 — dimensions label
             self._draw_label(p, sel)
 
-        # 6 — bottom hint bar
         self._draw_hints(p)
         p.end()
 

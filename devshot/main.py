@@ -1,20 +1,11 @@
-"""
-Devshot — Stage 3: Background App + Global Hotkey.
+"""Launcher and application lifecycle for Windows and Linux.
 
-Flow:
-  Ctrl+Shift+S (global, system-wide)  OR  tray-icon click  OR  button
-    → window hides
-    → 150 ms delay (lets OS redraw without our window)
-    → grab full screen  [HiDPI-corrected]
-    → show selection overlay  [HiDPI-corrected]
-    → user drags + Enter
-    → captured region shown as preview
-    → window reappears
-
-  Closing the launcher window hides it to the system tray (does NOT quit).
-  Quit via right-click → "Quit Devshot" in the tray menu.
+Windows/X11 capture the primary screen before region selection. Wayland delegates
+capture to the desktop portal. Both flows open the same annotation editor.
 """
 
+import argparse
+import os
 import sys
 
 from PySide6.QtCore import QRect, Qt, QTimer
@@ -33,6 +24,9 @@ from devshot.ui.overlay import OverlayWindow
 from devshot.ui.tray import TrayManager
 from devshot.utils.hotkey import GlobalHotkeyManager
 from devshot.ui.editor import EditorWindow
+from devshot import __version__
+from devshot.utils.focus import activate_window
+from devshot.utils.instance import AppInstance
 
 
 # ── Palette & style helpers ──────────────────────────────────────────────────
@@ -106,10 +100,15 @@ class LauncherWindow(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._overlay: OverlayWindow | None = None
-        self._last_pixmap: QPixmap | None = None
         self._editor: EditorWindow | None = None   # kept alive until replaced
         self._tray: TrayManager | None = None
         self._hotkey: GlobalHotkeyManager | None = None
+        self._capture_active = False
+        self._portal = None
+        self._return_to_launcher = True
+        self._capture_timer = QTimer(self)
+        self._capture_timer.setSingleShot(True)
+        self._capture_timer.timeout.connect(self._grab_and_show)
         self._setup_ui()
         self._setup_hotkey()          # in-window fallback shortcut
         self._setup_tray_and_hotkey() # Stage 3: tray + global hotkey
@@ -173,6 +172,7 @@ class LauncherWindow(QWidget):
         self._status.setFont(QFont(_FONT_UI, 10))
         self._status.setStyleSheet(f"color:{_MUTED};")
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status.setWordWrap(True)
         root.addWidget(self._status)
         root.addSpacing(20)
 
@@ -199,7 +199,8 @@ class LauncherWindow(QWidget):
         root.addSpacing(14)
 
         # — Hint ————————————————————————————————————————————————————————
-        hint = QLabel("Ctrl+Alt+S works system-wide  ·  closing this window hides to tray")
+        hint = QLabel("Ctrl+Alt+S to capture  ·  Linux: bind devshot --capture in desktop settings")
+        hint.setWordWrap(True)
         hint.setFont(QFont(_FONT_UI, 8))
         hint.setStyleSheet(f"color:{_MUTED};")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -228,7 +229,7 @@ class LauncherWindow(QWidget):
             self._hotkey.activated.connect(self._trigger)
             self._status.setText("Ready — Ctrl+Alt+S active system-wide")
         else:
-            self._status.setText("Ready — global hotkey unavailable (use button or tray)")
+            self._status.setText("Ready — use the button, tray, or desktop shortcut (devshot --capture)")
 
         # Unregister hotkey cleanly when the application exits
         QApplication.instance().aboutToQuit.connect(self._hotkey.unregister)
@@ -245,19 +246,44 @@ class LauncherWindow(QWidget):
         else:
             # No system tray — allow normal quit
             event.accept()
+            QApplication.instance().quit()
 
     # ── Screenshot flow ──────────────────────────────────────────────────
 
     def _trigger(self) -> None:
+        if self._capture_active:
+            if self._editor is not None:
+                activate_window(self._editor, self._editor._canvas)
+            return
+        self._capture_active = True
+        self._return_to_launcher = self.isVisible() or self._tray is None
         print("[capture] Triggered — hiding launcher window...")
         self._shot_btn.setEnabled(False)
         self._status.setText("Preparing…")
         self.hide()
         # Wait for the OS to redraw the desktop without our window
-        QTimer.singleShot(150, self._grab_and_show)
+        self._capture_timer.start(150)
 
     def _grab_and_show(self) -> None:
-        screen_px = ScreenshotEngine.grab_fullscreen()
+        if sys.platform.startswith("linux") and (
+            os.environ.get("XDG_SESSION_TYPE") == "wayland" or os.environ.get("WAYLAND_DISPLAY")
+        ):
+            try:
+                from devshot.core.portal import PortalCapture
+
+                self._portal = PortalCapture(self)
+                self._portal.captured.connect(self._open_editor)
+                self._portal.cancelled.connect(self._on_cancelled)
+                self._portal.failed.connect(self._capture_failed)
+                self._portal.start()
+            except Exception as exc:
+                self._capture_failed(str(exc))
+            return
+        try:
+            screen_px = ScreenshotEngine.grab_fullscreen()
+        except Exception as exc:
+            self._capture_failed(str(exc))
+            return
         dpr = screen_px.devicePixelRatio()
         print(f"[capture] Fullscreen grabbed: {screen_px.width()}×{screen_px.height()} physical px (DPR: {dpr:.2f})")
         self._overlay = OverlayWindow(screen_px)
@@ -283,54 +309,27 @@ class LauncherWindow(QWidget):
         if self._overlay is None:
             return
 
-        # Qt-level calls (sufficient on Linux/macOS)
-        self._overlay.raise_()
-        self._overlay.activateWindow()
-        self._overlay.setFocus()
-
-        # Windows-specific: AttachThreadInput to inherit foreground rights
-        try:
-            import ctypes
-            user32   = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-
-            hwnd = int(self._overlay.winId())
-
-            # Thread ID of whichever app currently owns the foreground
-            fg_hwnd      = user32.GetForegroundWindow()
-            fg_thread_id = user32.GetWindowThreadProcessId(fg_hwnd, None)
-            our_thread_id = kernel32.GetCurrentThreadId()
-
-            # Attach so we inherit the foreground thread's focus permissions
-            if fg_thread_id and fg_thread_id != our_thread_id:
-                user32.AttachThreadInput(fg_thread_id, our_thread_id, True)
-
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            user32.ShowWindow(hwnd, 5)  # SW_SHOW
-
-            # Detach immediately — don't linger
-            if fg_thread_id and fg_thread_id != our_thread_id:
-                user32.AttachThreadInput(fg_thread_id, our_thread_id, False)
-
-            print(f"[focus] Foreground focus acquired (overlay HWND: {hwnd:#x}, active: {self._overlay.isActiveWindow()}, focus: {self._overlay.hasFocus()})")
-        except Exception as exc:
-            print(f"[focus] Warning during Win32 focus steal: {exc}")
+        activate_window(self._overlay)
 
     def _on_captured(self, screen_px: QPixmap, rect: QRect) -> None:
         print(f"[capture] Region confirmed: {rect.width()}×{rect.height()} at ({rect.x()}, {rect.y()})")
-        cropped = ScreenshotEngine.crop_region(screen_px, rect)
-        self._last_pixmap = cropped
+        self._overlay = None
+        try:
+            cropped = ScreenshotEngine.crop_region(screen_px, rect)
+            self._open_editor(cropped)
+        except Exception as exc:
+            self._capture_failed(str(exc))
+
+    def _open_editor(self, cropped: QPixmap) -> None:
         # Open the annotation editor (keep reference to prevent GC)
         self._editor = EditorWindow(cropped)
         print("[editor] Annotation editor opened")
         self._status.setText(
-            f"✓  Captured {rect.width()} × {rect.height()} px  —  annotation editor opened"
+            f"✓ Captured {cropped.width()} × {cropped.height()} physical px"
         )
         self._status.setStyleSheet(
             f"color:{_GREEN}; font-family:'{_FONT_UI}'; font-size:10px;"
         )
-        self._shot_btn.setEnabled(True)
         # Keep the launcher HIDDEN while the editor is open — showing it here
         # would bring it on top of (or behind) the editor window, causing confusion.
         # Instead, reveal the launcher only after the editor is closed.
@@ -338,28 +337,68 @@ class LauncherWindow(QWidget):
 
     def _on_editor_closed(self) -> None:
         """Called when the EditorWindow is destroyed — restore the launcher."""
-        self.show()
-        self.activateWindow()
+        self._editor = None
+        self._finish_capture()
+
+    def _finish_capture(self) -> None:
+        self._capture_active = False
+        self._overlay = None
+        if self._portal is not None:
+            self._portal.deleteLater()
+            self._portal = None
+        self._shot_btn.setEnabled(True)
+        if self._return_to_launcher:
+            self.show()
+            self.activateWindow()
+
+    def _capture_failed(self, message: str) -> None:
+        self._return_to_launcher = True
+        self._status.setText("Capture failed: " + message)
+        self._finish_capture()
 
     def _on_cancelled(self) -> None:
         print("[capture] Capture cancelled by user — returning to launcher")
         self._status.setText("Cancelled")
         self._status.setStyleSheet(f"color:{_MUTED}; font-family:'{_FONT_UI}'; font-size:10px;")
-        self._shot_btn.setEnabled(True)
-        self.show()
-        self.activateWindow()
+        self._finish_capture()
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Devshot screenshot and annotation utility")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--capture", action="store_true", help="start a capture in the running instance")
+    parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.self_test:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
     app = QApplication(sys.argv)
     app.setApplicationName("Devshot")
-    app.setApplicationVersion("0.1.0")
+    app.setApplicationVersion(__version__)
+    app.setOrganizationName("Devshot")
     app.setQuitOnLastWindowClosed(False)  # quit via tray menu only
 
+    if args.self_test:
+        from devshot.utils.smoke import smoke_test
+
+        smoke_test()
+        return
+
+    instance = AppInstance(app)
+    try:
+        if not instance.start_or_forward("capture" if args.capture else "show"):
+            return
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+    app.aboutToQuit.connect(instance.close)
     win = LauncherWindow()
+    instance.command_received.connect(lambda command: win._trigger() if command == "capture" else win.show())
+    app.aboutToQuit.connect(lambda: win._portal.cancel() if win._portal else None)
     win.show()
+    if args.capture:
+        QTimer.singleShot(0, win._trigger)
 
     sys.exit(app.exec())
 

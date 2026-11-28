@@ -58,7 +58,7 @@ class TrayManager(QObject):
         super().__init__(parent)
         self._tray = QSystemTrayIcon(self)
         self._tray.setIcon(_make_tray_icon())
-        self._tray.setToolTip("Devshot  ·  Ctrl+Shift+S to capture")
+        self._tray.setToolTip("Devshot · Take Screenshot")
         self._build_menu()
         self._tray.activated.connect(self._on_activated)
         self._tray.show()
@@ -66,7 +66,7 @@ class TrayManager(QObject):
     # ── Internal ─────────────────────────────────────────────────────────
 
     def _build_menu(self) -> None:
-        menu = QMenu()
+        self._menu = menu = QMenu()
 
         act_shot = menu.addAction("📷  Take Screenshot")
         act_shot.triggered.connect(self.screenshot_triggered)

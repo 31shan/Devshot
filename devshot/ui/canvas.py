@@ -46,9 +46,11 @@ from __future__ import annotations
 
 import enum
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import QLineEdit, QWidget
+
+from devshot.core.history import AnnotationHistory
 
 from devshot.core.objects import (
     AnnotationObject,
@@ -113,6 +115,8 @@ class AnnotationCanvas(QWidget):
         super().__init__(parent)
         self._pixmap   = pixmap
         self._objects:  list[AnnotationObject] = []
+        self._history = AnnotationHistory()
+        self._gesture_changed = False
         self._selected: AnnotationObject | None = None
         self._preview:  AnnotationObject | None = None  # live object during drag
         self._tool   = ToolType.RECT
@@ -132,7 +136,7 @@ class AnnotationCanvas(QWidget):
 
         # Stage 6: inline text input widget (created/destroyed per interaction)
         self._text_input: QLineEdit | None = None
-        self._swallow_next_esc: bool = False  # set after Esc-triggered commit
+        self._editing_object: TextObject | None = None
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -163,6 +167,7 @@ class AnnotationCanvas(QWidget):
         high-DPR QPixmap also works in logical coords, so paint() calls map
         1-to-1 without any transform — correct and crisp.
         """
+        self._commit_text()
         result = self._pixmap.copy()          # preserves pixel data and DPR
         p = QPainter(result)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -256,6 +261,7 @@ class AnnotationCanvas(QWidget):
         self._pending_text_ipos = ipos   # image-space anchor for the TextObject
 
         inp = QLineEdit(self)
+        inp.installEventFilter(self)
         inp.setPlaceholderText("Type and press Enter…")
 
         # Style: dark pill matching the design language
@@ -281,6 +287,9 @@ class AnnotationCanvas(QWidget):
         inp.setFocus()
 
         self._text_input = inp
+        if self._editing_object is not None:
+            inp.setText(self._editing_object.text)
+            inp.selectAll()
         self._state      = _State.TEXTEDIT
 
         # Notify EditorWindow to pause its Enter shortcut (Gotcha #8)
@@ -314,23 +323,51 @@ class AnnotationCanvas(QWidget):
         self._text_input.deleteLater()
         self._text_input = None
 
-        # If the commit was triggered by focus-loss (e.g. Esc native key),
-        # the Esc event will propagate to the canvas next and deselect the
-        # just-placed object.  Swallow that one Esc event.
-        self._swallow_next_esc = True
-
         # Restore normal state
         self._state = _State.IDLE
         self.text_input_active.emit(False)   # re-enable Enter shortcut in editor
 
-        if text:
+        if self._editing_object is not None:
+            obj = self._editing_object
+            if text and text != obj.text:
+                obj.text = text
+                self._history.record(self._objects)
+            self._selected = obj
+            self._state = _State.SELECTED
+            self._editing_object = None
+        elif text:
             obj = TextObject(ipos, text)
             self._objects.append(obj)
+            self._history.record(self._objects)
             self._selected = obj
             self._state    = _State.SELECTED
 
         self.setFocus()
         self.update()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._text_input and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                # Cancel typing without also deselecting or closing the editor.
+                watched.setText("")
+                self._commit_text()
+                return True
+        return super().eventFilter(watched, event)
+
+    def undo(self) -> None:
+        self._restore_history(False)
+
+    def redo(self) -> None:
+        self._restore_history(True)
+
+    def _restore_history(self, redo: bool) -> None:
+        self._commit_text()
+        objects = self._history.redo() if redo else self._history.undo()
+        if objects is not None:
+            self._objects = objects
+            self._selected = self._preview = None
+            self._state = _State.IDLE
+            self.update()
 
     # ── Mouse events ──────────────────────────────────────────────────────
 
@@ -359,6 +396,8 @@ class AnnotationCanvas(QWidget):
             if self._state == _State.SELECTED and self._selected is not None:
                 handle = self._selected.hit_handle(ipos)
                 if handle:
+                    self._selected.begin_resize()
+                    self._gesture_changed = False
                     self._active_handle  = handle
                     self._resize_origin  = self._selected.bounding_rect()
                     self._drag_start_i   = ipos
@@ -370,6 +409,7 @@ class AnnotationCanvas(QWidget):
             if hit and self._state == _State.SELECTED and hit is self._selected:
                 # Press on currently-selected object → start moving
                 self._state        = _State.MOVING
+                self._gesture_changed = False
                 self._drag_start_w = wpos
                 self._drag_start_i = ipos
                 return
@@ -411,8 +451,13 @@ class AnnotationCanvas(QWidget):
             self._tool = ToolType.TEXT
             self.tool_changed.emit(ToolType.TEXT)
         ipos = self._to_image(wpos)
+        hit = self._top_object_at(ipos)
+        self._editing_object = hit if isinstance(hit, TextObject) else None
+        if self._editing_object is not None:
+            ipos = QPoint(self._editing_object._pos)
         self._selected = None
         self._state    = _State.IDLE
+        self._preview = None
         self._open_text_input(wpos, ipos)
 
     def mouseMoveEvent(self, event) -> None:
@@ -432,6 +477,7 @@ class AnnotationCanvas(QWidget):
             dx = ipos.x() - prev_i.x()
             dy = ipos.y() - prev_i.y()
             self._selected.move_by(dx, dy)
+            self._gesture_changed |= bool(dx or dy)
             self._drag_start_i = ipos   # update origin for next delta
             self.update()
 
@@ -441,6 +487,7 @@ class AnnotationCanvas(QWidget):
             self._selected._resize_from_handles(
                 self._active_handle, self._resize_origin, delta
             )
+            self._gesture_changed |= not delta.isNull()
             self.update()
 
         else:
@@ -459,6 +506,7 @@ class AnnotationCanvas(QWidget):
             )
             if big_enough:
                 self._objects.append(self._preview)
+                self._history.record(self._objects)
                 self._selected = self._preview
                 self._state    = _State.SELECTED
             else:
@@ -467,10 +515,14 @@ class AnnotationCanvas(QWidget):
             self.update()
 
         elif self._state == _State.MOVING:
+            if self._gesture_changed:
+                self._history.record(self._objects)
             self._state = _State.SELECTED
             self.update()
 
         elif self._state == _State.RESIZING:  # Stage 8
+            if self._gesture_changed:
+                self._history.record(self._objects)
             self._active_handle = None
             self._state = _State.SELECTED
             self.update()
@@ -495,6 +547,7 @@ class AnnotationCanvas(QWidget):
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and not mods:
             if self._selected and self._selected in self._objects:
                 self._objects.remove(self._selected)
+                self._history.record(self._objects)
                 self._selected = None
                 self._state    = _State.IDLE
                 self.update()
@@ -502,10 +555,8 @@ class AnnotationCanvas(QWidget):
 
         # Escape: deselect first; if nothing to deselect → bubble to EditorWindow
         if key == Qt.Key.Key_Escape:
-            # Swallow one Esc after a text-commit triggered by focus-loss/Esc
-            if self._swallow_next_esc:
-                self._swallow_next_esc = False
-                return
+            if self._state in (_State.MOVING, _State.RESIZING) and self._gesture_changed:
+                self._history.record(self._objects)
             if self._selected or self._state != _State.IDLE or self._preview:
                 self._selected = None
                 self._state    = _State.IDLE

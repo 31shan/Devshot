@@ -1,5 +1,6 @@
-K# Virtual environment
+# Virtual environment
 venv/
+.venv/
 
 # Python cache
 __pycache__/
@@ -11,6 +12,8 @@ build/
 dist/
 *.spec
 *.egg-info/
+release/
+.pytest_cache/
 
 # OS artifacts
 .DS_Store

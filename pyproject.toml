@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devshot"
+version = "1.0.0"
+description = "Keyboard-first screenshots and annotations for Windows and Linux"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6-Essentials==6.11.1",
+    "Pillow==12.2.0",
+    "mss==10.2.0",
+    "keyboard==0.13.5; sys_platform == 'win32'",
+]
+
+[project.scripts]
+devshot = "devshot.main:main"
+
+[tool.setuptools.packages.find]
+include = ["devshot*"]
+
+[tool.setuptools]
+include-package-data = false

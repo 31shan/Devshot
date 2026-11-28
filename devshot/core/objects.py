@@ -1,44 +1,8 @@
-"""Annotation object data model — Stages 4, 5, 6, 7 & 8.
+"""Editable annotations stored in logical image coordinates (physical pixels / DPR).
 
-All AnnotationObject subclasses store their geometry in **image-pixel space**
-— the logical coordinate system of the cropped QPixmap (physical_px / DPR).
-
-Why this matters
-----------------
-The AnnotationCanvas applies a translate + scale QPainter transform so every
-object's paint() call works in image coords without modification.  When we
-render the final export we paint at scale=1 directly onto a copy of the
-pixmap — no coordinate remapping is needed.
-
-Coordinate example (DPR = 1.5, captured region = 500 × 400 logical px):
-  Pixmap physical size : 750 × 600 px
-  Image logical space  : 0..500 × 0..400  ← objects live here
-  Canvas widget space  : varies by window size (canvas maps via _scale)
-
-Stage 6 additions
------------------
-  TextObject  — text label placed at a point; rendered via QPainter.drawText.
-                Font size is stored in image-pixel units so it exports at the
-                correct scale.
-
-Stage 7 additions
------------------
-  BlurObject  — pixelates / blurs a rectangular region using Pillow
-                (GaussianBlur) with a Qt-only pixelation fallback.
-                The blurred tile is pre-baked and cached for fast paint().
-  HighlightObject — semi-transparent amber filled rectangle.
-
-Stage 8 additions
------------------
-  Resize handle system on the base class:
-    supports_resize()       → bool        whether this object has resize handles
-    get_handles()           → dict        eight named handle rects in image-space
-    hit_handle(pos)         → str | None  which handle key is under pos
-    _resize_from_handles()  → None        update geometry from handle + delta
-    _draw_handles()         → None        paint the 8 blue handle squares
-  Box shapes (Rect, Circle, Blur, Highlight) implement _apply_rect().
-  Arrow / Line override _resize_from_handles() to move endpoints.
-  Freehand / Text override supports_resize() → False.
+The canvas transforms these coordinates for display. Exports paint directly onto
+a copy of the captured pixmap, preserving its resolution and device pixel ratio.
+Box shapes and endpoints support resizing; text and pen strokes support movement.
 """
 
 from __future__ import annotations
@@ -46,17 +10,17 @@ from __future__ import annotations
 import enum
 import math
 
+from devshot.core.blur import _pillow_blur
+
 from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
-    QImage,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
-    QPolygon,
     QPolygonF,
 )
 
@@ -187,6 +151,12 @@ class AnnotationObject:
     def supports_resize(self) -> bool:
         """Return True if this object shows 8 resize handles when selected."""
         return True
+
+    def begin_resize(self) -> None:
+        """Capture endpoints once; subsequent drag deltas are cumulative."""
+        if hasattr(self, "_start"):
+            self._resize_start = QPoint(self._start)
+            self._resize_end = QPoint(self._end)
 
     def get_handles(self) -> dict[str, QRect]:
         """Return 8 handle rects in image-pixel space (based on bounding rect)."""
@@ -331,13 +301,13 @@ class LineObject(AnnotationObject):
     ) -> None:
         """Lines: handles on the left side drag start; right side drags end."""
         if handle in ("tl", "bl", "ml"):
-            self._start = self._start + delta
+            self._start = self._resize_start + delta
         elif handle in ("tr", "br", "mr"):
-            self._end = self._end + delta
+            self._end = self._resize_end + delta
         elif handle == "tc":
-            self._start = self._start + delta
+            self._start = self._resize_start + delta
         elif handle == "bc":
-            self._end = self._end + delta
+            self._end = self._resize_end + delta
 
 
 class ArrowObject(AnnotationObject):
@@ -421,9 +391,9 @@ class ArrowObject(AnnotationObject):
     ) -> None:
         """Arrow: left-side handles move tail; right-side handles move head."""
         if handle in ("tl", "bl", "ml", "tc"):
-            self._start = self._start + delta
+            self._start = self._resize_start + delta
         else:
-            self._end = self._end + delta
+            self._end = self._resize_end + delta
 
 
 class FreehandObject(AnnotationObject):
@@ -529,6 +499,7 @@ class TextObject(AnnotationObject):
         self.text      = text
         self.font_size = font_size
         self._font     = QFont("Segoe UI", font_size)
+        self._font.setPixelSize(font_size)
         self._font.setWeight(QFont.Weight.Bold)
 
     def supports_resize(self) -> bool:
@@ -584,64 +555,11 @@ class TextObject(AnnotationObject):
         pass   # text objects have no second endpoint
 
 
-# ── Stage 7 helpers ───────────────────────────────────────────────────────────
-
-def _pixelate_fallback(pixmap: QPixmap, rect: QRect, block: int = 12) -> QPixmap:
-    """Qt-only pixelation: shrink then expand without interpolation."""
-    cropped = pixmap.copy(rect)
-    if cropped.isNull():
-        return QPixmap()
-    tiny = cropped.scaled(
-        max(1, rect.width() // block),
-        max(1, rect.height() // block),
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.FastTransformation,
-    )
-    result = tiny.scaled(
-        rect.width(), rect.height(),
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.FastTransformation,
-    )
-    result.setDevicePixelRatio(pixmap.devicePixelRatio())
-    return result
-
-
-def _pillow_blur(pixmap: QPixmap, phys_rect: QRect, radius: int = 14) -> QPixmap:
-    """Crop phys_rect from pixmap, apply Gaussian blur, return new QPixmap.
-
-    ``phys_rect`` is in *physical* pixel coordinates (already multiplied by DPR).
-    Falls back to _pixelate_fallback() if Pillow is unavailable.
-    """
-    if phys_rect.width() < 1 or phys_rect.height() < 1:
-        return QPixmap()
-    try:
-        from PIL import Image, ImageFilter  # type: ignore[import]
-
-        cropped_px = pixmap.copy(phys_rect)
-        q_img = cropped_px.toImage().convertToFormat(
-            QImage.Format.Format_RGBA8888
-        )
-        w, h = q_img.width(), q_img.height()
-        ptr  = q_img.bits()            # memoryview
-        pil  = Image.frombytes("RGBA", (w, h), bytes(ptr))
-        blurred = pil.filter(ImageFilter.GaussianBlur(radius=radius))
-        raw  = blurred.tobytes("raw", "RGBA")
-        out  = QImage(raw, w, h, QImage.Format.Format_RGBA8888)
-        px   = QPixmap.fromImage(out)
-        px.setDevicePixelRatio(pixmap.devicePixelRatio())
-        return px
-    except Exception as exc:
-        print(f"[blur] Pillow error ({exc}); using pixelation fallback.")
-        return _pixelate_fallback(pixmap, phys_rect)
-
-
-# ── Stage 7: Blur object ──────────────────────────────────────────────────────
 
 class BlurObject(AnnotationObject):
     """Blurred / pixelated rectangular region drawn over the screenshot.
 
-    The blurred tile is pre-baked from the source QPixmap at construction and
-    re-baked whenever the rectangle changes.  This keeps paint() lightweight.
+    The blurred tile is generated on demand and reused until the rectangle changes.
 
     ``source_pixmap`` is the full captured image in image-logical px (with DPR
     already stamped).  It is stored as a read-only reference.
@@ -660,12 +578,17 @@ class BlurObject(AnnotationObject):
         self._start  = QPoint(start)
         self._end    = QPoint(end)
         self._tile: QPixmap | None = None
-        self._bake()
+        self._tile_dirty = True
 
     # ── Internal ──────────────────────────────────────────────────────────
 
+    def _invalidate_tile(self) -> None:
+        self._tile = None
+        self._tile_dirty = True
+
     def _bake(self) -> None:
-        """Pre-compute the blurred tile for the current logical rect."""
+        """Generate the blurred tile for the current logical rect."""
+        self._tile_dirty = False
         r = self.bounding_rect()
         if r.width() < 4 or r.height() < 4:
             self._tile = None
@@ -691,7 +614,7 @@ class BlurObject(AnnotationObject):
     def _apply_rect(self, r: QRect) -> None:
         self._start = r.topLeft()
         self._end   = r.bottomRight()
-        self._bake()
+        self._invalidate_tile()
 
     # ── Paint ─────────────────────────────────────────────────────────────
 
@@ -699,6 +622,8 @@ class BlurObject(AnnotationObject):
         r = self.bounding_rect()
         if r.width() < 1 or r.height() < 1:
             return
+        if self._tile_dirty:
+            self._bake()
         p.save()
         if self._tile and not self._tile.isNull():
             p.drawPixmap(
@@ -707,7 +632,7 @@ class BlurObject(AnnotationObject):
             )
         else:
             # Ultimate fallback: opaque dark fill so something visible appears
-            p.fillRect(r, QColor(0, 0, 0, 180))
+            p.fillRect(r, QColor(0, 0, 0, 255))
         p.restore()
         if selected:
             self._draw_selection_ring(p)
@@ -719,11 +644,11 @@ class BlurObject(AnnotationObject):
         delta = QPoint(dx, dy)
         self._start += delta
         self._end   += delta
-        self._bake()
+        self._invalidate_tile()
 
     def update_end(self, pos: QPoint) -> None:
         self._end = QPoint(pos)
-        self._bake()
+        self._invalidate_tile()
 
 
 # ── Stage 7: Highlight object ─────────────────────────────────────────────────
