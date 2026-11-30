@@ -3,9 +3,13 @@
 ## Scope and decisions
 
 Ship the local capture/annotation/copy/save workflow for personal use on Windows
-and Linux. Keep the existing separate editor. Use a portable folder rather than
-a self-extracting executable; build on each native OS. No AI, cloud, updater,
-installer, or autostart changes in v1.
+and Linux. Keep the existing separate editor and build on each native OS.
+For the Windows x64 beta, offer a per-user MSI alongside the portable build.
+The MSI adds Desktop and Start menu shortcuts and opens the management window
+after an interactive install. Start with Windows is opt-in.
+Linux x86-64 uses a self-extracting setup run as the current user. It adds an
+application-menu entry and optional Desktop shortcut. Starting at sign-in is
+off by default and the desktop owns the global capture shortcut.
 
 Windows retains Ctrl+Alt+S. Linux uses a desktop custom shortcut invoking
 `Devshot --capture`, avoiding privileged keyboard hooks. X11 uses direct primary
@@ -34,7 +38,12 @@ python scripts/build_release.py
 
 The build performs an offscreen rendering smoke check and generates archives and
 SHA-256 checksums in `release/`. The workflow uploads native Windows and Linux
-artifacts. A passing headless build does not establish desktop compatibility.
+artifacts. On Windows x64 it also builds a standalone MSI and checksum. Use
+`python scripts/build_windows_installer.py` to rebuild the MSI from an existing
+Windows bundle in `dist/Devshot/`. The Linux job packages its native tarball
+into `Devshot-1.0.0-linux-x86_64-Setup.run` and tests setup and removal in an
+isolated home directory. A passing headless build does not establish desktop
+compatibility.
 
 ## Verification recorded during preparation
 
@@ -44,11 +53,10 @@ artifacts. A passing headless build does not establish desktop compatibility.
 | Ubuntu 22.04 container, Python 3.10, Qt offscreen | All 31 regression tests passed, including real D-Bus portal request/response serialization |
 | Windows portable executable | Native build and packaged offscreen rendering check passed |
 | Linux X11 virtual display | First fixture failed to fill the display without a window manager; fixture corrected, rerun pending |
-| Linux native portable archive | Pending a running Docker Linux engine or the GitHub Actions build |
+| Linux native portable archive and installer | Pending a running Docker Linux engine or the GitHub Actions build |
 | Physical Windows/Linux desktops | Manual acceptance checks below remain pending |
 
-No stable tag or GitHub release has been published. Changes remain uncommitted;
-the repository owner will handle the GitHub push.
+Public release publication follows the desktop checks below.
 
 To repeat the complete Linux checks locally with Docker Desktop's Linux engine:
 
@@ -71,8 +79,14 @@ Record OS, desktop/session, monitor scaling, result, and any error for each run.
 
 - [ ] Windows: capture from another app with Ctrl+Alt+S; confirm focus and clipboard paste.
 - [ ] Windows: 100% and fractional scaling; selection matches saved physical pixels.
+- [ ] Windows MSI: install in a standard account without Python, open from
+      both shortcuts, enter background mode, and capture while tray-only.
+- [ ] Windows MSI: test startup off and on across sign-in, then uninstall
+      while the tray app is running and verify that saved PNGs remain.
 - [ ] Linux laptop: record distribution, desktop, X11/Wayland, and scale.
 - [ ] Linux: launch and capture through the configured desktop shortcut without root.
+- [ ] Linux setup: install without Python, verify tray or app-menu recovery,
+      test startup off and on across sign-in, and uninstall without removing PNGs.
 - [ ] Wayland (if used): permission, successful capture, cancellation, and retry.
 - [ ] Place, move, resize, delete, undo/redo, and edit text; export matches preview.
 - [ ] Copy/save/Markdown produce the current image; clipboard paste works in another app.
@@ -92,5 +106,5 @@ release notes to a GitHub release. Do not claim untested desktops as supported.
 ## Deferred
 
 Mixed-monitor selection, text/freehand resize, color/stroke controls, native
-Wayland shortcut registration, installer/signing/updater, packaging for other
+Wayland shortcut registration, signing/updater, packaging for other
 architectures, and all remote/AI features.

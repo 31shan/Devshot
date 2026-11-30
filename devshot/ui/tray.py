@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 # ── Icon factory ─────────────────────────────────────────────────────────────
 
-def _make_tray_icon() -> QIcon:
+def make_app_icon() -> QIcon:
     """Draw a minimal camera-dot icon entirely in Qt (no asset files needed)."""
     size = 64          # draw at 64 × 64; the OS will scale down for the tray
     px = QPixmap(size, size)
@@ -53,11 +53,12 @@ class TrayManager(QObject):
     """
 
     screenshot_triggered = Signal()
+    launcher_requested = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._tray = QSystemTrayIcon(self)
-        self._tray.setIcon(_make_tray_icon())
+        self._tray.setIcon(make_app_icon())
         self._tray.setToolTip("Devshot · Take Screenshot")
         self._build_menu()
         self._tray.activated.connect(self._on_activated)
@@ -70,6 +71,8 @@ class TrayManager(QObject):
 
         act_shot = menu.addAction("📷  Take Screenshot")
         act_shot.triggered.connect(self.screenshot_triggered)
+        act_open = menu.addAction("Open Devshot")
+        act_open.triggered.connect(self.launcher_requested)
 
         menu.addSeparator()
 

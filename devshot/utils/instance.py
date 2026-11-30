@@ -60,7 +60,7 @@ class AppInstance(QObject):
             return
         if socket.canReadLine():
             command = bytes(socket.readLine()).decode("utf-8", errors="replace").strip()
-            if command in ("capture", "show"):
+            if command in ("background", "capture", "quit", "show"):
                 self.command_received.emit(command)
             socket.disconnectFromServer()
 

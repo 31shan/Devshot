@@ -2,7 +2,18 @@
 
 ## Start and capture
 
-Run the portable executable or `python -m devshot` in your environment.
+On Windows, open the x64 beta MSI. Once Devshot opens, optionally enable
+**Start with Windows** and choose **Run in background**. Open **Devshot** from
+the Desktop, Start menu, or tray menu to change the setting or uninstall.
+Windows may place the tray icon under the arrow near the clock.
+
+On Linux, run `sh ./Devshot-1.0.0-linux-x86_64-Setup.run` from the download
+folder. Devshot opens after setup. **Start at login** is off by default.
+**Run in background** hides the window. Reopen it from the applications menu,
+Desktop shortcut (if supported), or tray. Use **Copy capture shortcut command**
+to set up **Ctrl+Alt+S** in your desktop settings.
+
+The portable executable and `python -m devshot` also work without setup.
 On Windows press **Ctrl+Alt+S**, click **Take Screenshot**, or single-click the
 tray icon. On Linux configure a desktop shortcut for the absolute Devshot
 executable path followed by `--capture` (see README).
@@ -10,6 +21,10 @@ executable path followed by `--capture` (see README).
 Only one instance runs per user. Launching again shows its launcher; `--capture`
 starts a capture. Repeated capture requests during selection/editing reuse the
 active session instead of opening overlapping captures.
+
+To remove the installed app, open Devshot and choose **Uninstall Devshot**.
+The installer removes the program, shortcuts, and the optional startup entry.
+Your PNG exports under `~/devshots/` stay on disk.
 
 ## Select a region
 

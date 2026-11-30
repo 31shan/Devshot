@@ -7,13 +7,16 @@ capture to the desktop portal. Both flows open the same annotation editor.
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -21,12 +24,14 @@ from PySide6.QtWidgets import (
 
 from devshot.core.screenshot import ScreenshotEngine
 from devshot.ui.overlay import OverlayWindow
-from devshot.ui.tray import TrayManager
+from devshot.ui.tray import TrayManager, make_app_icon
 from devshot.utils.hotkey import GlobalHotkeyManager
 from devshot.ui.editor import EditorWindow
 from devshot import __version__
 from devshot.utils.focus import activate_window
 from devshot.utils.instance import AppInstance
+from devshot.utils.linux_install import DESKTOP_ID, LinuxInstallation
+from devshot.utils.windows_install import WindowsInstallation
 
 
 # ── Palette & style helpers ──────────────────────────────────────────────────
@@ -105,6 +110,7 @@ class LauncherWindow(QWidget):
         self._hotkey: GlobalHotkeyManager | None = None
         self._capture_active = False
         self._portal = None
+        self._installation = WindowsInstallation.current() or LinuxInstallation.current()
         self._return_to_launcher = True
         self._capture_timer = QTimer(self)
         self._capture_timer.setSingleShot(True)
@@ -141,7 +147,7 @@ class LauncherWindow(QWidget):
         title.setFont(QFont(_FONT_UI, 20, QFont.Weight.Bold))
         title.setStyleSheet(f"color:{_TEXT}; letter-spacing:1px;")
 
-        badge = QLabel("v0.1")
+        badge = QLabel(f"v{__version__}")
         badge.setFont(QFont(_FONT_UI, 8, QFont.Weight.Bold))
         badge.setStyleSheet(
             f"color:{_ACCENT}; background:#2a0a0a;"
@@ -163,9 +169,10 @@ class LauncherWindow(QWidget):
         root.addSpacing(22)
 
         # — Preview ————————————————————————————————————————————————————
-        self._preview = PreviewPanel()
-        root.addWidget(self._preview)
-        root.addSpacing(16)
+        if self._installation is None:
+            self._preview = PreviewPanel()
+            root.addWidget(self._preview)
+            root.addSpacing(16)
 
         # — Status label ——————————————————————————————————————————————
         self._status = QLabel("Ready — take your first screenshot")
@@ -180,26 +187,38 @@ class LauncherWindow(QWidget):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
-        self._shot_btn = QPushButton("  Take Screenshot")
+        self._shot_btn = QPushButton("Take Screenshot")
         self._shot_btn.setStyleSheet(_btn_style(primary=True))
         self._shot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._shot_btn.setFixedHeight(40)
         self._shot_btn.clicked.connect(self._trigger)
 
-        quit_btn = QPushButton("Quit")
-        quit_btn.setStyleSheet(_btn_style(primary=False))
-        quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        quit_btn.setFixedHeight(40)
-        quit_btn.setFixedWidth(80)
-        quit_btn.clicked.connect(QApplication.instance().quit)
+        self._background_btn = QPushButton("Run in background" if self._installation else "Quit")
+        self._background_btn.setStyleSheet(_btn_style(primary=False))
+        self._background_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._background_btn.setFixedHeight(40)
+        if self._installation:
+            self._background_btn.clicked.connect(self._run_in_background)
+        else:
+            self._background_btn.setFixedWidth(80)
+            self._background_btn.clicked.connect(QApplication.instance().quit)
 
         btn_row.addWidget(self._shot_btn)
-        btn_row.addWidget(quit_btn)
+        btn_row.addWidget(self._background_btn)
         root.addLayout(btn_row)
         root.addSpacing(14)
 
+        if self._installation:
+            self._add_install_controls(root)
+
         # — Hint ————————————————————————————————————————————————————————
-        hint = QLabel("Ctrl+Alt+S to capture  ·  Linux: bind devshot --capture in desktop settings")
+        if isinstance(self._installation, LinuxInstallation):
+            hint_text = "Reopen Devshot from your app menu or tray. Set Ctrl+Alt+S in your desktop shortcuts."
+        elif self._installation:
+            hint_text = "Find Devshot near the Windows clock."
+        else:
+            hint_text = "Ctrl+Alt+S to capture  ·  Linux: bind devshot --capture in desktop settings"
+        hint = QLabel(hint_text)
         hint.setWordWrap(True)
         hint.setFont(QFont(_FONT_UI, 8))
         hint.setStyleSheet(f"color:{_MUTED};")
@@ -207,6 +226,83 @@ class LauncherWindow(QWidget):
         root.addWidget(hint)
 
         self.adjustSize()
+
+    def _add_install_controls(self, root: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        linux = isinstance(self._installation, LinuxInstallation)
+        self._startup = QCheckBox("Start at login" if linux else "Start with Windows")
+        self._startup.setStyleSheet(f"color: {_TEXT};")
+        try:
+            self._startup.setChecked(self._installation.starts_at_login())
+        except OSError as exc:
+            self._startup.setEnabled(False)
+            self._startup.setToolTip(str(exc))
+        self._startup.clicked.connect(self._change_startup)
+        row.addWidget(self._startup)
+        row.addStretch()
+
+        uninstall = QPushButton("Uninstall Devshot")
+        uninstall.setStyleSheet(_btn_style())
+        uninstall.clicked.connect(self._uninstall)
+        row.addWidget(uninstall)
+        root.addLayout(row)
+        root.addSpacing(12)
+        if linux:
+            copy_command = QPushButton("Copy capture shortcut command")
+            copy_command.setStyleSheet(_btn_style())
+            copy_command.clicked.connect(self._copy_capture_command)
+            root.addWidget(copy_command, alignment=Qt.AlignmentFlag.AlignLeft)
+            root.addSpacing(10)
+
+    def _copy_capture_command(self) -> None:
+        QApplication.clipboard().setText(self._installation.capture_command)
+        self._status.setText("Command copied — paste it into your desktop’s shortcut settings.")
+
+    def _change_startup(self, enabled: bool) -> None:
+        try:
+            self._installation.set_start_at_login(enabled)
+        except OSError as exc:
+            self._startup.setChecked(not enabled)
+            QMessageBox.warning(self, "Startup setting", str(exc))
+
+    def _uninstall(self) -> None:
+        if self._capture_active:
+            return
+        choice = QMessageBox.question(
+            self, "Uninstall Devshot",
+            "Remove Devshot from this PC? Your saved screenshots will be kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._installation.uninstall()
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not start uninstall", str(exc))
+            return
+        QApplication.instance().quit()
+
+    def show_launcher(self) -> None:
+        if self._capture_active:
+            if self._editor is not None:
+                activate_window(self._editor, self._editor.focusWidget())
+            elif self._overlay is not None:
+                activate_window(self._overlay)
+            return
+        self.showNormal()
+        activate_window(self)
+
+    def can_run_in_background(self) -> bool:
+        return self._tray is not None or isinstance(self._installation, LinuxInstallation)
+
+    def _run_in_background(self) -> None:
+        if self.can_run_in_background():
+            self.hide()
+            if self._tray is not None:
+                self._tray.notify("Devshot is running", "Use the tray menu to capture, reopen, or quit.")
+        else:
+            QApplication.instance().quit()
 
     def _setup_hotkey(self) -> None:
         """In-window shortcut — acts as a reliable fallback when the window is focused."""
@@ -221,6 +317,10 @@ class LauncherWindow(QWidget):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = TrayManager(parent=self)
             self._tray.screenshot_triggered.connect(self._trigger)
+            self._tray.launcher_requested.connect(self.show_launcher)
+        elif isinstance(self._installation, WindowsInstallation):
+            self._background_btn.setText("Quit")
+            self._background_btn.setToolTip("No system tray is available in this Windows session.")
 
         # -- Global hotkey --
         self._hotkey = GlobalHotkeyManager(parent=self)
@@ -228,6 +328,10 @@ class LauncherWindow(QWidget):
         if ok:
             self._hotkey.activated.connect(self._trigger)
             self._status.setText("Ready — Ctrl+Alt+S active system-wide")
+        elif isinstance(self._installation, LinuxInstallation):
+            self._status.setText("Ready — take a screenshot or use your desktop capture shortcut")
+        elif self._installation:
+            self._status.setText("Ready — use Take Screenshot or the Devshot tray icon")
         else:
             self._status.setText("Ready — use the button, tray, or desktop shortcut (devshot --capture)")
 
@@ -238,11 +342,7 @@ class LauncherWindow(QWidget):
         """Hide to tray instead of quitting (quit via tray → Quit Devshot)."""
         if self._tray is not None:
             event.ignore()
-            self.hide()
-            self._tray.notify(
-                "Devshot is running",
-                "Press Ctrl+Alt+S anytime to capture  ·  Right-click tray to quit.",
-            )
+            self._run_in_background()
         else:
             # No system tray — allow normal quit
             event.accept()
@@ -256,7 +356,7 @@ class LauncherWindow(QWidget):
                 activate_window(self._editor, self._editor._canvas)
             return
         self._capture_active = True
-        self._return_to_launcher = self.isVisible() or self._tray is None
+        self._return_to_launcher = self.isVisible() or not self.can_run_in_background()
         print("[capture] Triggered — hiding launcher window...")
         self._shot_btn.setEnabled(False)
         self._status.setText("Preparing…")
@@ -368,7 +468,11 @@ class LauncherWindow(QWidget):
 def main() -> None:
     parser = argparse.ArgumentParser(description="Devshot screenshot and annotation utility")
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--capture", action="store_true", help="start a capture in the running instance")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--capture", action="store_true", help="start a capture in the running instance")
+    mode.add_argument("--background", action="store_true", help="start in the background")
+    mode.add_argument("--quit", action="store_true", help="quit an idle running instance")
+    mode.add_argument("--install", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.self_test:
@@ -377,6 +481,9 @@ def main() -> None:
     app.setApplicationName("Devshot")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("Devshot")
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName(DESKTOP_ID)
+    app.setWindowIcon(make_app_icon())
     app.setQuitOnLastWindowClosed(False)  # quit via tray menu only
 
     if args.self_test:
@@ -385,18 +492,47 @@ def main() -> None:
         smoke_test()
         return
 
+    if args.install:
+        if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False) or os.geteuid() == 0:
+            parser.error("Install the packaged Linux build as your regular desktop user.")
+        try:
+            installer = LinuxInstallation.for_user()
+            installer.install(Path(sys.executable).resolve().parent)
+            installer.open_app()
+        except OSError as exc:
+            QMessageBox.critical(None, "Could not install Devshot", str(exc))
+            sys.exit(1)
+        return
+
     instance = AppInstance(app)
+    command = "quit" if args.quit else "capture" if args.capture else "background" if args.background else "show"
     try:
-        if not instance.start_or_forward("capture" if args.capture else "show"):
+        if not instance.start_or_forward(command):
             return
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
+    if args.quit:
+        instance.close()
+        return
     app.aboutToQuit.connect(instance.close)
     win = LauncherWindow()
-    instance.command_received.connect(lambda command: win._trigger() if command == "capture" else win.show())
+    def handle_command(request: str) -> None:
+        if request == "capture":
+            win._trigger()
+        elif request == "show":
+            win.show_launcher()
+        elif request == "quit":
+            if win._capture_active:
+                win.show_launcher()
+            else:
+                app.quit()
+
+    instance.command_received.connect(handle_command)
     app.aboutToQuit.connect(lambda: win._portal.cancel() if win._portal else None)
-    win.show()
+    start_hidden = args.background and win.can_run_in_background()
+    if not start_hidden and not (args.capture and isinstance(win._installation, LinuxInstallation)):
+        win.show()
     if args.capture:
         QTimer.singleShot(0, win._trigger)
 

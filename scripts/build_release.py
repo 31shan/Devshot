@@ -14,6 +14,44 @@ sys.path.insert(0, str(ROOT))
 from devshot import __version__
 
 
+def _app_icon(system: str) -> Path:
+    from PIL import Image, ImageDraw
+
+    path = ROOT / "build" / ("Devshot.ico" if system == "windows" else "devshot.png")
+    path.parent.mkdir(exist_ok=True)
+    icon = Image.new("RGBA", (256, 256))
+    draw = ImageDraw.Draw(icon)
+    draw.ellipse((12, 12, 244, 244), fill="#C0392B")
+    draw.ellipse((64, 64, 192, 192), fill="#ffffff")
+    draw.ellipse((92, 92, 164, 164), fill="#C0392B")
+    if system == "windows":
+        icon.save(path, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (256, 256)])
+    else:
+        icon.save(path)
+    return path
+
+
+def _write_checksum(path: Path) -> None:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    path.with_name(path.name + ".sha256").write_text(f"{digest.hexdigest()}  {path.name}\n", encoding="utf-8")
+
+
+def _linux_setup(archive: Path, machine: str) -> Path:
+    header = (ROOT / "scripts" / "linux-setup.sh").read_text(encoding="ascii")
+    header = header.rstrip("\n") + "\n"
+    header = header.replace("@ARCH@", machine).replace("@PAYLOAD_LINE@", str(header.count("\n") + 1))
+    setup = archive.with_name(archive.name.removesuffix(".tar.gz") + "-Setup.run")
+    with setup.open("wb") as target, archive.open("rb") as payload:
+        target.write(header.encode("ascii"))
+        shutil.copyfileobj(payload, target)
+    setup.chmod(0o755)
+    _write_checksum(setup)
+    return setup
+
+
 def main() -> None:
     import PyInstaller.__main__
 
@@ -21,6 +59,7 @@ def main() -> None:
     if system not in ("windows", "linux"):
         raise SystemExit("v1 builds target Windows and Linux.")
     output = ROOT / "dist"
+    icon = _app_icon(system)
     os.environ.setdefault("PYINSTALLER_CONFIG_DIR", str(ROOT / "build" / "pyinstaller-cache"))
     args = [
         "--noconfirm", "--clean", "--onedir", "--name", "Devshot",
@@ -31,7 +70,7 @@ def main() -> None:
         "--exclude-module", "PIL.AvifImagePlugin",
     ]
     if system == "windows":
-        args.append("--windowed")
+        args.extend(["--windowed", "--icon", str(icon)])
     else:
         args.extend(["--hidden-import", "PySide6.QtDBus"])
     args.append(str(ROOT / "scripts" / "launcher.py"))
@@ -40,6 +79,8 @@ def main() -> None:
     if system == "windows":
         # The application paints with raster Qt Widgets and does not use OpenGL.
         (bundle / "_internal" / "PySide6" / "opengl32sw.dll").unlink(missing_ok=True)
+    else:
+        shutil.copy2(icon, bundle / icon.name)
     for name in ("README.md", "HOW_TO_USE.md", "RELEASE.md", "THIRD_PARTY_NOTICES.md", "LICENSE"):
         if (ROOT / name).exists():
             shutil.copy2(ROOT / name, bundle / name)
@@ -88,11 +129,14 @@ def main() -> None:
     archive = Path(shutil.make_archive(str(release / archive_name),
                                      "zip" if system == "windows" else "gztar",
                                      root_dir=output, base_dir="Devshot"))
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_name(archive.name + ".sha256").write_text(
-        f"{digest}  {archive.name}\n", encoding="utf-8"
-    )
+    _write_checksum(archive)
     print(f"Built and smoke-tested: {archive}")
+    if system == "windows" and platform.machine().lower() in ("amd64", "x86_64"):
+        from build_windows_installer import build_installer
+
+        build_installer(bundle, release, icon)
+    elif system == "linux":
+        print(f"Built per-user Linux installer: {_linux_setup(archive, platform.machine().lower())}")
 
 
 if __name__ == "__main__":
