@@ -2,18 +2,20 @@
 
 A compact, Apple-inspired pill bar pinned to the bottom of the editor
 window.  Shows all tool buttons with their keyboard shortcut labels,
-highlights the active tool with the accent colour, and shows editor-level
-keyboard hints on the left side.
+highlights the active tool with the accent colour, and groups export actions
+on the right.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QWidget,
 )
 
@@ -60,113 +62,135 @@ class AnnotationToolbar(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._buttons: dict[ToolType, QPushButton] = {}
-        self._active  = ToolType.RECT
+        self._export_hints: list[QLabel] = []
         self._setup_ui()
 
     # ── UI construction ───────────────────────────────────────────────────
 
     def _setup_ui(self) -> None:
-        self.setFixedHeight(52)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setObjectName("annotationToolbar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
-            f"background: {_SURFACE};"
-            f"border-top: 1px solid {_BORDER};"
+            f"QWidget#annotationToolbar {{ background: {_SURFACE};"
+            f" border-top: 1px solid {_BORDER}; }}"
         )
 
         row = QHBoxLayout(self)
         row.setContentsMargins(20, 8, 20, 8)
-        row.setSpacing(4)
+        row.setSpacing(16)
 
-        # ── Left: active tool name ───────────────────────────────────────
-        self._tool_label = QLabel("Rectangle")
-        self._tool_label.setFont(QFont(_FONT, 9, QFont.Weight.Bold))
-        self._tool_label.setStyleSheet(
-            f"color: {_ACCENT}; background: transparent; min-width: 80px;"
-        )
-        row.addWidget(self._tool_label)
-
-        # ── Center: tool buttons ─────────────────────────────────────────
-        row.addStretch()
-
+        tools = QHBoxLayout()
+        tools.setSpacing(4)
+        group = QButtonGroup(self)
         for tool, symbol, key, tip, enabled in _TOOLS:
             btn = QPushButton(f"{symbol}  {key}")
-            btn.setToolTip(tip)
+            description = f"{tip} ({key})"
+            if tool == ToolType.HIGHLIGHT:
+                description += " — drag on the image to highlight an area"
+            btn.setToolTip(description)
+            btn.setAccessibleName(tip)
             btn.setFixedSize(46, 34)
             btn.setFont(QFont(_FONT, 9, QFont.Weight.Bold))
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             btn.setCursor(
                 Qt.CursorShape.PointingHandCursor if enabled
                 else Qt.CursorShape.ForbiddenCursor
             )
             btn.setEnabled(enabled)
-            btn.clicked.connect(lambda _checked, t=tool: self._on_click(t))
+            btn.clicked.connect(lambda _checked, t=tool: self.tool_changed.emit(t))
+            group.addButton(btn)
             self._buttons[tool] = btn
-            row.addWidget(btn)
+            tools.addWidget(btn)
 
+        row.addLayout(tools)
         row.addStretch()
 
         # ── Right: output action buttons ──────────────────────────────────
-        _actions = [
-            ("copy",      "📋 Copy",      "Copy to clipboard  (Ctrl+C)"),
-            ("save",      "💾 Save",      "Save to file  (Ctrl+S)"),
-            ("copy_save", "↩ Copy+Save",  "Copy & save  (Enter)"),
-        ]
-        for action_id, label, tip in _actions:
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        export_actions = (
+            ("copy", "Copy", "Copy to clipboard and keep editing", "Ctrl+C"),
+            ("save", "Save", "Save a PNG and close", "Ctrl+S"),
+            ("copy_save", "Copy + Save", "Copy, save a PNG, and close", "Enter"),
+        )
+        for action_id, label, description, shortcut in export_actions:
             btn = QPushButton(label)
-            btn.setToolTip(tip)
-            btn.setFixedHeight(32)
-            btn.setFont(QFont(_FONT, 8, QFont.Weight.Bold))
+            btn.setToolTip(f"{description} ({shortcut})")
+            btn.setAccessibleDescription(f"{description} ({shortcut})")
+            btn.setFixedHeight(34)
+            action_font = QFont(_FONT)
+            action_font.setPixelSize(12)
+            action_font.setWeight(QFont.Weight.DemiBold)
+            btn.setFont(action_font)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            hint = QLabel("↵ Enter" if shortcut == "Enter" else shortcut, btn)
+            hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            hint.setStyleSheet(
+                f"QLabel {{ color: #b3b3c5; font-family: '{_FONT}';"
+                " font-size: 10px; font-weight: 400; }"
+                "QLabel:disabled { color: #737386; }"
+            )
+            self._export_hints.append(hint)
+            content = QHBoxLayout(btn)
+            content.setContentsMargins(10, 0, 10, 0)
+            content.addStretch()
+            content.addWidget(hint, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+            # Leave room for the shortcut without changing the button's hit area.
+            right_padding = hint.sizeHint().width() + 22
+            label_width = QFontMetrics(action_font).horizontalAdvance(label)
+            btn.setFixedWidth(label_width + right_padding + 14)
+            primary = action_id == "copy_save"
+            fill = "#2c2c3c" if primary else "#20202c"
+            border = "#414154" if primary else "#303040"
             btn.setStyleSheet(
                 f"QPushButton {{"
-                f"  background: #252535; color: {_TEXT};"
-                f"  border: 1px solid {_BORDER}; border-radius: 6px;"
-                f"  padding: 0 10px;"
-                f"  font-family: '{_FONT}'; font-size: 8px; font-weight: 700;"
+                f"  background: {fill}; color: {_TEXT};"
+                f"  border: 1px solid {border}; border-radius: 6px;"
+                f"  text-align: left; padding: 0 {right_padding}px 0 10px;"
                 f"}}"
-                f"QPushButton:hover {{ background: #3a3a52; color: #ffffff; }}"
-                f"QPushButton:pressed {{ background: {_ACCENT}; color: #ffffff; }}"
+                "QPushButton:hover:enabled { background: #37374a; }"
+                "QPushButton:pressed:enabled { background: #1c1c28; }"
+                "QPushButton:focus { border-color: #9696ae; }"
+                "QPushButton:disabled { color: #88889b; }"
             )
             btn.clicked.connect(
                 lambda _checked, aid=action_id: self.action_triggered.emit(aid)
             )
-            row.addWidget(btn)
+            actions.addWidget(btn)
+        row.addLayout(actions)
 
-        self._refresh_styles()
-
-    # ── Slots ─────────────────────────────────────────────────────────────
-
-    def _on_click(self, tool: ToolType) -> None:
-        self.set_active(tool)
-        self.tool_changed.emit(tool)
+        self._style_tool_buttons()
+        self.set_active(ToolType.RECT)
 
     # ── Public API ────────────────────────────────────────────────────────
 
     def set_active(self, tool: ToolType) -> None:
         """Highlight the given tool button as active."""
-        self._active = tool
-        # Update the active tool label text
-        for t, _sym, _key, tip, _en in _TOOLS:
-            if t == tool:
-                label = tip.split("(")[0].strip()
-                self._tool_label.setText(label)
-                break
-        self._refresh_styles()
+        button = self._buttons.get(tool)
+        if button is not None:
+            button.setChecked(True)
+
+    def set_export_shortcuts_enabled(self, enabled: bool) -> None:
+        """Reflect whether the editor can currently use the shown shortcuts."""
+        for hint in self._export_hints:
+            hint.setEnabled(enabled)
 
     # ── Style helpers ─────────────────────────────────────────────────────
 
-    def _refresh_styles(self) -> None:
-        for tool, btn in self._buttons.items():
-            active = (tool == self._active)
-            enabled = btn.isEnabled()
-            bg  = _ACCENT if active else "transparent"
-            fg  = "#ffffff" if active else (_MUTED if not enabled else "#888899")
-            bdr = _ACCENT if active else "transparent"
-            hbg = "#a93226" if active else "#252535"
+    def _style_tool_buttons(self) -> None:
+        for btn in self._buttons.values():
             btn.setStyleSheet(
                 f"QPushButton {{"
-                f"  background: {bg}; color: {fg};"
-                f"  border: 1px solid {bdr}; border-radius: 6px;"
-                f"  font-family: '{_FONT}'; font-size: 9px; font-weight: 700;"
+                f"  background: transparent; color: #888899;"
+                f"  border: 1px solid transparent; border-radius: 6px;"
+                f"  font-family: '{_FONT}'; font-size: 11px; font-weight: 700;"
                 f"}}"
-                f"QPushButton:hover:enabled {{ background: {hbg}; color: #ffffff; }}"
-                f"QPushButton:disabled {{ opacity: 0.35; }}"
+                f"QPushButton:hover:enabled {{ background: #252535; color: #ffffff; }}"
+                f"QPushButton:checked {{ background: {_ACCENT}; color: #ffffff; }}"
+                f"QPushButton:checked:hover:enabled {{ background: #a93226; }}"
+                f"QPushButton:focus {{ border-color: #888899; }}"
+                f"QPushButton:disabled {{ color: {_MUTED}; }}"
             )

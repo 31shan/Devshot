@@ -199,6 +199,7 @@ class EditorWindow(QWidget):
 
     def _on_text_input_active(self, active: bool) -> None:
         """Enable/disable Enter shortcuts so typing text doesn't save+close."""
+        self._toolbar.set_export_shortcuts_enabled(not active)
         for sc in self._enter_shortcuts:
             sc.setEnabled(not active)
         # Let the inline editor own copy/save/undo keys while typing.
@@ -209,7 +210,7 @@ class EditorWindow(QWidget):
     # ── Toolbar output button handler ─────────────────────────────────────
 
     def _on_toolbar_action(self, action_id: str) -> None:
-        """Handle the 📋/💾/↩ buttons in the toolbar."""
+        """Handle the export buttons in the toolbar."""
         match action_id:
             case "copy":
                 self._action_copy()

@@ -1,4 +1,4 @@
-# Using Devshot 1.0
+﻿# Using Devshot 1.0
 
 ## Start and capture
 

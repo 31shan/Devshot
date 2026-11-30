@@ -46,8 +46,8 @@ from __future__ import annotations
 
 import enum
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QLineEdit, QWidget
 
 from devshot.core.history import AnnotationHistory
@@ -110,6 +110,7 @@ class AnnotationCanvas(QWidget):
 
     _BG     = QColor("#0f0f12")
     _SHADOW = QColor(0, 0, 0, 60)
+    _FRAME  = QColor("#626273")
 
     def __init__(self, pixmap: QPixmap, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -599,9 +600,11 @@ class AnnotationCanvas(QWidget):
         # 1 — dark background
         p.fillRect(self.rect(), self._BG)
 
-        # 2 — subtle drop shadow behind the image frame
+        # Paint the frame in widget coordinates to keep it thin at any zoom.
         shadow = self._image_rect.adjusted(4, 4, 4, 4)
         p.fillRect(shadow, self._SHADOW)
+        p.setPen(QPen(self._FRAME, 1))
+        p.drawRect(QRectF(self._image_rect).adjusted(-0.5, -0.5, 0.5, 0.5))
 
         # 3 — base screenshot (maps physical pixmap → logical image_rect)
         p.drawPixmap(
