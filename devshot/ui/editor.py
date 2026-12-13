@@ -11,7 +11,7 @@ Keyboard shortcuts
     Ctrl + C       → copy to clipboard  (stay open, keep annotating)
     Ctrl+Shift+C   → copy Markdown image link to clipboard  (Stage 12)
     Esc            → if object selected: deselect (handled by canvas)
-                     if nothing selected: close without copy/save
+                     if nothing selected: close, confirming unexported work
 
 Event-propagation design
 ------------------------
@@ -26,19 +26,22 @@ from __future__ import annotations
 from hashlib import sha256
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import (
+    QCloseEvent,
     QClipboard,
     QColor,
     QFont,
     QKeySequence,
     QPalette,
     QPixmap,
+    QScreen,
     QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
     QLabel,
+    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
@@ -55,16 +58,18 @@ _FONT_UI = "Segoe UI"
 class EditorWindow(QWidget):
     """Full annotation editor: screenshot → annotate → copy / save."""
 
-    def __init__(self, pixmap: QPixmap) -> None:
+    def __init__(self, pixmap: QPixmap, screen: QScreen | None = None) -> None:
         super().__init__()
         self._pixmap = pixmap
         self._saved_path: Path | None = None
         self._saved_digest: bytes | None = None
+        self._copied_digest: bytes | None = None
         self._closing = False
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._setup_window()
         self._setup_ui()
         self._setup_shortcuts()
+        self._size_for_screen(screen or self.screen())
         self.showMaximized()
         # Force keyboard focus to the canvas after the window is fully shown.
         # `setFocus()` in _setup_ui() fires before the OS registers the window,
@@ -97,6 +102,17 @@ class EditorWindow(QWidget):
         self.setAutoFillBackground(True)
         self.setPalette(pal)
 
+    def _size_for_screen(self, screen: QScreen) -> None:
+        self.setScreen(screen)
+        available = screen.availableGeometry()
+        image_size = self._pixmap.deviceIndependentSize()
+        preferred = QSize(
+            round(image_size.width()) + 80,
+            round(image_size.height()) + 80 + self._toolbar.sizeHint().height(),
+        ).expandedTo(QSize(760, 360)).expandedTo(self.minimumSizeHint())
+        self.resize(preferred.boundedTo(available.size() * 0.9))
+        self.move(available.center() - self.rect().center())
+
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -104,6 +120,7 @@ class EditorWindow(QWidget):
 
         # Annotation canvas fills all available space
         self._canvas = AnnotationCanvas(self._pixmap, parent=self)
+        self._canvas.setMinimumHeight(160)
         layout.addWidget(self._canvas, stretch=1)
 
         # Toolbar pinned to the bottom
@@ -227,6 +244,23 @@ class EditorWindow(QWidget):
             return
         super().keyPressEvent(event)
 
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._closing and self._canvas.has_annotations():
+            if self._saved_digest is not None or self._copied_digest is not None:
+                digest = self._image_digest(self._render())
+                if digest in (self._saved_digest, self._copied_digest):
+                    event.accept()
+                    return
+            result = QMessageBox.question(
+                self, "Discard annotations?", "Close the editor and discard your unexported annotations?",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if result != QMessageBox.StandardButton.Discard:
+                event.ignore()
+                return
+        event.accept()
+
     # ── Render + action helpers ───────────────────────────────────────────
 
     def _render(self) -> QPixmap:
@@ -237,16 +271,19 @@ class EditorWindow(QWidget):
         QApplication.clipboard().setPixmap(px, QClipboard.Mode.Clipboard)
         print("[editor] Copied to clipboard.")
 
+    @staticmethod
+    def _image_digest(px: QPixmap) -> bytes | None:
+        image = px.toImage()
+        return sha256(image.constBits()).digest() if not image.isNull() else None
+
     def _save_to_file(self, px: QPixmap) -> Path:
         """Save a PNG or reuse the last file if the rendered pixels match."""
-        image = px.toImage()
-        digest = sha256(image.constBits()).digest() if not image.isNull() else None
+        digest = self._image_digest(px)
         if self._saved_path and self._saved_path.exists() and digest == self._saved_digest:
             return self._saved_path
         path = save_png(px)
         self._saved_path = path
         self._saved_digest = digest
-        print(f"[editor] Saved: {str(path).encode('ascii', errors='backslashreplace').decode()}")
         return path
 
     # ── Action slots ──────────────────────────────────────────────────────
@@ -284,6 +321,7 @@ class EditorWindow(QWidget):
         """Copy to clipboard but keep the editor open."""
         px = self._render()
         self._copy_to_clipboard(px)
+        self._copied_digest = self._image_digest(px)
         self._show_toast("✔ Copied  (editor stays open)")
 
     def _action_markdown_copy(self) -> None:
@@ -294,7 +332,6 @@ class EditorWindow(QWidget):
         # Escape spaces/parentheses in local links. This does not upload images.
         md = f"![screenshot]({path.resolve().as_uri()})"
         QApplication.clipboard().setText(md)
-        print(f"[editor] Markdown copied: {md}")
         self._show_toast("✔ Markdown link copied to clipboard")
 
     def _try_save(self, px: QPixmap) -> Path | None:

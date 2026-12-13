@@ -1,6 +1,6 @@
 """Launcher and application lifecycle for Windows and Linux.
 
-Windows/X11 capture the primary screen before region selection. Wayland delegates
+Windows/X11 freeze the desktop and start selection under the pointer. Wayland delegates
 capture to the desktop portal. Both flows open the same annotation editor.
 """
 
@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QPixmap, QScreen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from devshot.core.screenshot import ScreenshotEngine
-from devshot.ui.overlay import OverlayWindow
+from devshot.ui.overlay import DesktopOverlay
 from devshot.ui.tray import TrayManager, make_app_icon
 from devshot.utils.hotkey import GlobalHotkeyManager
 from devshot.ui.editor import EditorWindow
@@ -46,6 +46,7 @@ _TEXT     = "#e8e8f0"
 _SUBTEXT  = "#666680"
 
 _FONT_UI = "Segoe UI"
+_LAUNCHER_HIDE_MS = 50  # Let the compositor present a frame without the launcher.
 
 
 def _btn_style(primary: bool = False) -> str:
@@ -104,7 +105,8 @@ class LauncherWindow(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self._overlay: OverlayWindow | None = None
+        self._overlay: DesktopOverlay | None = None
+        self._capture_screen: QScreen | None = None
         self._editor: EditorWindow | None = None   # kept alive until replaced
         self._tray: TrayManager | None = None
         self._hotkey: GlobalHotkeyManager | None = None
@@ -288,7 +290,7 @@ class LauncherWindow(QWidget):
             if self._editor is not None:
                 activate_window(self._editor, self._editor.focusWidget())
             elif self._overlay is not None:
-                activate_window(self._overlay)
+                self._overlay.activate()
             return
         self.showNormal()
         activate_window(self)
@@ -354,15 +356,17 @@ class LauncherWindow(QWidget):
         if self._capture_active:
             if self._editor is not None:
                 activate_window(self._editor, self._editor._canvas)
+            elif self._overlay is not None:
+                self._overlay.activate()
             return
         self._capture_active = True
+        launcher_visible = self.isVisible() and not self.isMinimized()
         self._return_to_launcher = self.isVisible() or not self.can_run_in_background()
-        print("[capture] Triggered — hiding launcher window...")
+        self._capture_screen = ScreenshotEngine.target_screen()
         self._shot_btn.setEnabled(False)
         self._status.setText("Preparing…")
         self.hide()
-        # Wait for the OS to redraw the desktop without our window
-        self._capture_timer.start(150)
+        self._capture_timer.start(_LAUNCHER_HIDE_MS if launcher_visible else 0)
 
     def _grab_and_show(self) -> None:
         if sys.platform.startswith("linux") and (
@@ -380,49 +384,36 @@ class LauncherWindow(QWidget):
                 self._capture_failed(str(exc))
             return
         try:
-            screen_px = ScreenshotEngine.grab_fullscreen()
+            screen = self._capture_screen
+            if screen not in QApplication.screens():
+                screen = ScreenshotEngine.target_screen()
+            snapshot = ScreenshotEngine.grab_desktop(screen)
+            self._overlay = DesktopOverlay(snapshot, self)
         except Exception as exc:
             self._capture_failed(str(exc))
             return
-        dpr = screen_px.devicePixelRatio()
-        print(f"[capture] Fullscreen grabbed: {screen_px.width()}×{screen_px.height()} physical px (DPR: {dpr:.2f})")
-        self._overlay = OverlayWindow(screen_px)
-        self._overlay.region_selected.connect(
-            lambda rect: self._on_captured(screen_px, rect)
-        )
+        self._overlay.region_selected.connect(self._on_captured)
         self._overlay.cancelled.connect(self._on_cancelled)
-        self._overlay.showFullScreen()
-        print("[overlay] Overlay window shown full-screen, scheduling focus acquisition...")
-        # 80 ms gives Windows time to register the HWND with the desktop
-        # compositor before we attempt to steal foreground focus.
-        QTimer.singleShot(80, self._force_overlay_focus)
+        self._overlay.show()
+        self._overlay.activate()
+        QTimer.singleShot(80, self._overlay, self._overlay.activate)
 
-    def _force_overlay_focus(self) -> None:
-        """Steal keyboard focus from whatever app currently owns the foreground.
-
-        Windows blocks SetForegroundWindow() when the calling process does not
-        own the foreground.  The solution is AttachThreadInput: we attach our
-        Qt UI thread to the foreground app's UI thread, temporarily inheriting
-        its foreground rights, call SetForegroundWindow, then detach.
-        This is the documented Win32 pattern for this exact problem.
-        """
-        if self._overlay is None:
+    def _on_captured(self, rect: QRect) -> None:
+        overlay = self._overlay
+        if overlay is None:
             return
-
-        activate_window(self._overlay)
-
-    def _on_captured(self, screen_px: QPixmap, rect: QRect) -> None:
-        print(f"[capture] Region confirmed: {rect.width()}×{rect.height()} at ({rect.x()}, {rect.y()})")
-        self._overlay = None
         try:
-            cropped = ScreenshotEngine.crop_region(screen_px, rect)
-            self._open_editor(cropped)
+            cropped, screen = overlay.snapshot.crop(rect)
+            self._open_editor(cropped, screen)
         except Exception as exc:
             self._capture_failed(str(exc))
+        finally:
+            overlay.deleteLater()
+            self._overlay = None
 
-    def _open_editor(self, cropped: QPixmap) -> None:
+    def _open_editor(self, cropped: QPixmap, screen: QScreen | None = None) -> None:
         # Open the annotation editor (keep reference to prevent GC)
-        self._editor = EditorWindow(cropped)
+        self._editor = EditorWindow(cropped, screen if screen in QApplication.screens() else None)
         print("[editor] Annotation editor opened")
         self._status.setText(
             f"✓ Captured {cropped.width()} × {cropped.height()} physical px"
@@ -442,6 +433,9 @@ class LauncherWindow(QWidget):
 
     def _finish_capture(self) -> None:
         self._capture_active = False
+        self._capture_screen = None
+        if self._overlay is not None:
+            self._overlay.deleteLater()
         self._overlay = None
         if self._portal is not None:
             self._portal.deleteLater()
@@ -454,6 +448,7 @@ class LauncherWindow(QWidget):
     def _capture_failed(self, message: str) -> None:
         self._return_to_launcher = True
         self._status.setText("Capture failed: " + message)
+        self._status.setStyleSheet(f"color:{_ACCENT}; font-family:'{_FONT_UI}'; font-size:10px;")
         self._finish_capture()
 
     def _on_cancelled(self) -> None:
@@ -531,7 +526,7 @@ def main() -> None:
     instance.command_received.connect(handle_command)
     app.aboutToQuit.connect(lambda: win._portal.cancel() if win._portal else None)
     start_hidden = args.background and win.can_run_in_background()
-    if not start_hidden and not (args.capture and isinstance(win._installation, LinuxInstallation)):
+    if not start_hidden and not args.capture:
         win.show()
     if args.capture:
         QTimer.singleShot(0, win._trigger)

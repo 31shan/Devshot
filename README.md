@@ -4,37 +4,44 @@ A keyboard-first screenshot and annotation utility for Windows and Linux.
 
 **Capture -> refine the region -> annotate -> Enter to copy and save.**
 
+## Install and run
+
+[**Download for Windows (x64)**](https://github.com/31shan/Devshot/releases/latest/download/Devshot-windows-x64-Setup.msi) · [**Download for Linux (x86-64)**](https://github.com/31shan/Devshot/releases/latest/download/Devshot-linux-x86_64-Setup.run)
+
+Both installers bundle the runtime and install for your user account.
+
+### Windows
+
+1. Download and double-click `Devshot-windows-x64-Setup.msi` to open setup.
+2. In Devshot, choose **Run in background**. Turn on **Start with Windows**
+   if you want Devshot to open at sign-in.
+3. Press **Ctrl+Alt+S** to capture. Use the Start menu, Desktop, or tray icon to reopen Devshot.
+
+### Linux
+
+1. Download `Devshot-linux-x86_64-Setup.run`. Open a terminal in the download
+   folder and run this command as your regular user.
+
+   ```sh
+   sh ./Devshot-linux-x86_64-Setup.run
+   ```
+
+2. Open **Devshot** from your applications menu. Click **Copy capture shortcut command**.
+3. In your desktop's keyboard settings, add a custom shortcut, paste the
+   command, and assign **Ctrl+Alt+S**. Press it to capture.
+
+To remove Devshot on either platform, open it and choose **Uninstall Devshot**.
+Your PNG exports stay on disk.
+
 ## Version 1
 
 - Rectangle, ellipse, arrow, line, smoothed pen, text, blur, and highlight.
 - Select, move, resize supported shapes, delete, undo, and redo.
 - Double-click text to edit it; double-click empty image space to insert text.
 - Copy to clipboard, save full-resolution PNG, and copy a local Markdown link.
-- Single running instance, tray access, and keyboard-controlled region selection.
-- Windows hotkey: **Ctrl+Alt+S**. Linux uses a desktop shortcut running `devshot --capture`.
+- Single running instance, tray access, and keyboard-controlled region selection across monitors on Windows and X11.
 
-## Install and run
-
-For the Windows x64 beta, open `Devshot-1.0.0-windows-x64-Setup.msi`.
-Setup bundles the runtime, installs for your Windows account, and opens Devshot.
-Select **Start with Windows** if you want it to launch when you sign in, then
-choose **Run in background**. Devshot stays near the clock and **Ctrl+Alt+S**
-starts a capture. The Desktop or Start menu shortcut reopens the controls.
-**Uninstall Devshot** removes the installation and shortcuts and keeps your PNGs.
-
-For the Linux x86-64 beta, download `Devshot-1.0.0-linux-x86_64-Setup.run`
-from the **devshot-Linux** build artifact in GitHub Actions. Run it once from
-the download folder as your regular desktop user:
-
-```sh
-sh ./Devshot-1.0.0-linux-x86_64-Setup.run
-```
-
-Setup bundles Python and installs for your user. It adds Devshot to your
-applications menu and creates a Desktop shortcut if you have a Desktop folder.
-Choose **Start at login** if you want it to start automatically, then select
-**Run in background**. To remove it, reopen Devshot and choose
-**Uninstall Devshot**. Your PNG exports stay on disk.
+## Portable and source builds
 
 Portable builds contain Python and dependencies. Extract the entire archive and
 run `Devshot.exe` (Windows) or `./Devshot` (Linux); keep `_internal/` beside it.
@@ -59,8 +66,8 @@ python3 -m venv venv
 ```
 
 Dependencies are pinned in `pyproject.toml` and `requirements.txt`: PySide6 Essentials,
-Pillow, MSS, and `keyboard` on Windows only. Installation requires internet access;
-normal capture and editing run locally without an account or uploads.
+Pillow, MSS, and `keyboard` on Windows only. Installing from source requires
+internet access. Capture and editing run locally.
 
 ## Linux setup
 
@@ -79,7 +86,8 @@ shortcut command** button copies the correct command for you. Examples:
 This starts Devshot if needed or asks the existing instance to capture. It does
 not require root or access to raw keyboard devices.
 
-- **X11:** Devshot captures the primary monitor and displays its selection overlay.
+- **X11:** Devshot starts the selection on the monitor under the pointer. Drag
+  or hold an arrow key to extend it across displays.
 - **Wayland:** Devshot requests the desktop screenshot portal. Your desktop owns
   permissions and region/window selection; its options vary by portal backend.
   Install `xdg-desktop-portal` and your desktop's matching backend if unavailable.
@@ -102,10 +110,11 @@ sudo apt install libxkbcommon-x11-0 libfontconfig1 libxrender1 libxcb-icccm4 \
 
 | Shortcut | Action |
 | --- | --- |
+| V | Select, move, or resize an annotation |
 | R / C / A / L / F / T / B / H | Rectangle / ellipse / arrow / line / pen / text / blur / highlight |
 | Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo (up to 100 completed changes) |
 | Delete / Backspace | Delete selection |
-| Esc | Deselect, then close; cancels inline typing |
+| Esc | Cancel typing or a drag, deselect, or close with a prompt for unexported annotations |
 | Ctrl+C | Copy image and keep editing |
 | Ctrl+S | Save and close |
 | Shift+Enter | Copy and close |
@@ -136,7 +145,8 @@ See [HOW_TO_USE.md](HOW_TO_USE.md), [RELEASE.md](RELEASE.md), and
 
 ## Current limits
 
-Direct capture supports the primary monitor; mixed-monitor selection is deferred.
+On Windows and X11, the pointer determines the starting monitor. A selection
+can span connected displays, and any space between displays is transparent in the PNG.
 Text is single-line and movable but has no resize handles; pen strokes cannot
 be resized. Color and stroke settings are fixed. There is no AI, cloud upload,
 or automatic updater. Linux Wayland behavior depends

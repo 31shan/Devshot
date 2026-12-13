@@ -1,135 +1,155 @@
-"""Screenshot capture engine — cross-platform (Windows + Linux).
+"""Freeze desktop screens and compose selections at native resolution."""
 
-HiDPI / Quality note
---------------------
-`QScreen.grabWindow(0)` and `PIL.ImageGrab.grab()` both suffer from DPI
-awareness issues on Windows: the Python process may have a different DPI
-awareness level than Qt, causing the capture to happen at a scaled-down
-virtual resolution (e.g. 1480×1055 instead of the true 1920×1080).
+from dataclasses import dataclass
 
-We use the `mss` library as the primary capture method.  `mss` explicitly
-sets DPI awareness to PER_MONITOR_AWARE before calling the Win32 GDI APIs,
-guaranteeing that the returned buffer is always in native physical pixels.
-Falls back to `QScreen.grabWindow(0)` on platforms without `mss`.
-
-Coordinate contract
--------------------
-- `grab_fullscreen()` → QPixmap whose size in *physical* pixels matches the
-  true native resolution; devicePixelRatio is stamped so Qt maps logical↔phys.
-- `crop_region(pixmap, rect)` → rect is in *logical* overlay coordinates;
-  we multiply by DPR to address physical pixels before calling pixmap.copy().
-"""
-
-from PySide6.QtCore import QRect
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QCursor, QGuiApplication, QImage, QPainter, QPixmap, QScreen
 
 
-def _grab_with_mss() -> QPixmap | None:
-    """Capture the primary screen using `mss` at true native physical resolution.
+def physical_rect(rect: QRect, dpr: float) -> QRect:
+    """Include every physical pixel touched by a screen-local logical rectangle."""
+    if rect.isEmpty():
+        return QRect()
+    return QRectF(
+        rect.x() * dpr, rect.y() * dpr, rect.width() * dpr, rect.height() * dpr
+    ).toAlignedRect()
 
-    `mss` sets DPI awareness to PER_MONITOR_AWARE internally before issuing
-    the Win32 BitBlt, so the result is always in native physical pixels
-    regardless of how Python or Qt configured the process DPI awareness.
 
-    Returns None if mss is not installed.
-    """
-    try:
-        import mss
+def _grab_with_mss(screen: QScreen) -> QPixmap:
+    """Fall back to MSS only when it can identify the selected screen."""
+    import mss
 
-        screen = QApplication.primaryScreen()
-        if screen is None:
-            raise RuntimeError("No screen is available.")
-        dpr = screen.devicePixelRatio()
-        geometry = screen.geometry()
-        with mss.mss() as sct:
-            # MSS enumeration order need not match Qt's primary screen.
-            candidates = [m for m in sct.monitors[1:] if
-                          abs(m["width"] - geometry.width() * dpr) <= 1 and
-                          abs(m["height"] - geometry.height() * dpr) <= 1]
-            positioned = [m for m in candidates if
-                          m["left"] == geometry.x() and m["top"] == geometry.y()]
-            if len(positioned) == 1:
-                monitor = positioned[0]
-            elif len(candidates) == 1:
-                monitor = candidates[0]
-            else:
-                return None  # Qt can identify the primary monitor unambiguously.
-            shot = sct.grab(monitor)
+    geometry = screen.geometry()
+    dpr = screen.devicePixelRatio()
+    native_size = physical_rect(QRect(0, 0, geometry.width(), geometry.height()), dpr).size()
+    with mss.mss() as capture:
+        candidates = [
+            monitor for monitor in capture.monitors[1:]
+            if abs(monitor["width"] - native_size.width()) <= 1
+            and abs(monitor["height"] - native_size.height()) <= 1
+        ]
+        positioned = [
+            monitor for monitor in candidates
+            if (monitor["left"], monitor["top"]) == (geometry.x(), geometry.y())
+        ]
+        matching = positioned or candidates
+        if len(matching) != 1:
+            raise RuntimeError("Could not identify the selected monitor.")
+        shot = capture.grab(matching[0])
 
-        # MSS supplies BGRx. Convert to owned, opaque Qt pixels since the
-        # fourth byte can contain an invalid alpha value.
-        image = QImage(shot.raw, shot.width, shot.height, QImage.Format.Format_ARGB32)
-        px = QPixmap.fromImage(image.convertToFormat(QImage.Format.Format_RGB32))
+    # MSS delivers BGRx. Discard the undefined alpha byte.
+    image = QImage(shot.raw, shot.width, shot.height, QImage.Format.Format_ARGB32)
+    pixmap = QPixmap.fromImage(image.convertToFormat(QImage.Format.Format_RGB32))
+    pixmap.setDevicePixelRatio(dpr)
+    return pixmap
 
-        # Stamp DPR so Qt maps physical→logical correctly for the overlay
-        screen = QApplication.primaryScreen()
-        px.setDevicePixelRatio(screen.devicePixelRatio())
 
-        dpr = screen.devicePixelRatio()
-        print(f"[screenshot] mss grab: {px.width()}x{px.height()} physical px "
-              f"(DPR: {dpr:.2f}, logical equiv: "
-              f"{int(px.width()/dpr)}x{int(px.height()/dpr)})")
-        return px
+@dataclass(frozen=True)
+class ScreenFrame:
+    screen: QScreen
+    geometry: QRect
+    pixmap: QPixmap
 
-    except ImportError:
-        print("[screenshot] mss not installed — falling back to Qt grab.")
-        return None
-    except PermissionError as exc:
-        print(f"[screenshot] mss BitBlt permission denied ({exc}) — falling back to Qt grab.")
-        return None
-    except Exception as exc:
-        print(f"[screenshot] mss grab failed ({exc}) — falling back to Qt grab.")
-        return None
+    @property
+    def native_rect(self) -> QRect:
+        # On Windows and X11 Qt scales the screen size around its native origin.
+        return QRect(self.geometry.topLeft(), self.pixmap.size())
+
+    def native_point(self, position: QPoint | QPointF) -> QPoint:
+        return self.native_rect.topLeft() + QPoint(
+            round(position.x() * self.pixmap.width() / self.geometry.width()),
+            round(position.y() * self.pixmap.height() / self.geometry.height()),
+        )
+
+    def overlay_rect(self, native: QRect) -> QRectF:
+        local = native.translated(-self.native_rect.topLeft())
+        sx = self.geometry.width() / self.pixmap.width()
+        sy = self.geometry.height() / self.pixmap.height()
+        return QRectF(local.x() * sx, local.y() * sy, local.width() * sx, local.height() * sy)
+
+
+class DesktopSnapshot:
+    """Screen frames share native desktop coordinates. The first is the start screen."""
+
+    def __init__(self, frames: tuple[ScreenFrame, ...]) -> None:
+        self.frames = frames
+        self.bounds = QRect()
+        for frame in frames:
+            self.bounds = self.bounds.united(frame.native_rect)
+
+    def crop(self, region: QRect) -> tuple[QPixmap, QScreen]:
+        parts = [(frame, frame.native_rect.intersected(region)) for frame in self.frames]
+        parts = [(frame, rect) for frame, rect in parts if not rect.isEmpty()]
+        if not parts:
+            raise ValueError("The capture region is outside the desktop.")
+
+        # Prefer the start screen for spanning captures. If the selection was
+        # moved away from it, use the screen covering most of the crop.
+        reference = parts[0][0]
+        if reference is not self.frames[0]:
+            reference = max(parts, key=lambda part: part[1].width() * part[1].height())[0]
+        for frame, overlap in parts:
+            if overlap == region:
+                return frame.pixmap.copy(region.translated(-frame.native_rect.topLeft())), frame.screen
+
+        result = QPixmap(region.size())
+        result.fill(Qt.GlobalColor.transparent)
+        with QPainter(result) as painter:
+            for frame, overlap in reversed(parts):
+                painter.drawPixmap(
+                    overlap.translated(-region.topLeft()),
+                    frame.pixmap,
+                    overlap.translated(-frame.native_rect.topLeft()),
+                )
+        result.setDevicePixelRatio(reference.pixmap.devicePixelRatio())
+        return result, reference.screen
 
 
 class ScreenshotEngine:
-    """Grabs screen content at true native physical resolution.
-
-    IMPORTANT: always call grab_fullscreen() BEFORE showing any overlay,
-    otherwise the overlay itself will appear in the captured image.
-    """
+    """Freeze screens before showing the selection overlay."""
 
     @staticmethod
-    def grab_fullscreen() -> QPixmap:
-        """Capture the entire primary screen at maximum quality.
+    def target_screen() -> QScreen | None:
+        return QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
 
-        Tries mss first (guaranteed physical-pixel capture on all platforms).
-        Falls back to Qt's QScreen.grabWindow() if mss is not available.
-        """
-        px = _grab_with_mss()
-        if px is not None:
-            return px
+    @staticmethod
+    def grab_desktop(start: QScreen | None = None) -> DesktopSnapshot:
+        start = start or ScreenshotEngine.target_screen()
+        if start is None:
+            raise RuntimeError("No desktop screen is available.")
+        screens = [start, *(screen for screen in start.virtualSiblings() if screen != start)]
+        return DesktopSnapshot(tuple(
+            ScreenFrame(screen, screen.geometry(), ScreenshotEngine.grab_fullscreen(screen))
+            for screen in screens
+        ))
 
-        # Qt fallback (when mss is not installed)
-        screen = QApplication.primaryScreen()
+    @staticmethod
+    def grab_fullscreen(screen: QScreen | None = None) -> QPixmap:
+        screen = screen or ScreenshotEngine.target_screen()
         if screen is None:
             raise RuntimeError("No desktop screen is available.")
-        px = screen.grabWindow(0)
-        if px.isNull():
+
+        # Qt's native Windows and X11 backends resolve the selected screen's
+        # origin and return native pixels with the screen's device pixel ratio.
+        pixmap = screen.grabWindow(0)
+        if not pixmap.isNull():
+            return pixmap
+        try:
+            pixmap = _grab_with_mss(screen)
+        except Exception as exc:
+            raise RuntimeError(f"Could not capture the selected screen: {exc}") from exc
+        if pixmap.isNull():
             raise RuntimeError("Screen capture was denied or is unavailable in this session.")
-        px.setDevicePixelRatio(screen.devicePixelRatio())
-        dpr = screen.devicePixelRatio()
-        print(f"[screenshot] Qt grab: {px.width()}x{px.height()} physical px (DPR: {dpr:.2f})")
-        return px
+        return pixmap
 
     @staticmethod
     def crop_region(pixmap: QPixmap, rect: QRect) -> QPixmap:
-        """Return the cropped sub-image for a *logical* QRect.
-
-        `rect` comes from the overlay widget which works in logical coordinates.
-        The grabbed pixmap lives in physical pixels, so we scale the rect by DPR
-        before cropping, then tag the result with the same DPR so preview widgets
-        render it at the correct size.
-        """
+        """Translate a logical overlay rectangle to native screenshot pixels."""
         dpr = pixmap.devicePixelRatio()
-        phys = QRect(
-            int(rect.x()      * dpr), int(rect.y()      * dpr),
-            int(rect.width()  * dpr), int(rect.height() * dpr),
-        )
-        phys = phys.intersected(QRect(0, 0, pixmap.width(), pixmap.height()))
-        if phys.isEmpty():
+        bounds = QRect(0, 0, pixmap.width(), pixmap.height())
+        region = physical_rect(rect, dpr).intersected(bounds)
+        if region.isEmpty():
             raise ValueError("The capture region is outside the screen.")
-        cropped = pixmap.copy(phys)
+        cropped = pixmap.copy(region)
         cropped.setDevicePixelRatio(dpr)
         return cropped

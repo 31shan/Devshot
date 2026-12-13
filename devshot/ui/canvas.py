@@ -19,7 +19,7 @@ transform does the mapping for us.
 State machine
 -------------
 IDLE      ─── press on image, drawing tool ──→ DRAWING
-IDLE      ─── press on existing object     ──→ SELECTED
+IDLE      ─── Select tool on object        ──→ SELECTED
 DRAWING   ─── release (big enough)          ──→ SELECTED
 DRAWING   ─── release (too small)           ──→ IDLE
 SELECTED  ─── press on handle               ──→ RESIZING  (Stage 8)
@@ -70,6 +70,7 @@ from devshot.core.objects import (
 # ── Key → Tool ────────────────────────────────────────────────────────────────
 
 _KEY_TOOL: dict[int, ToolType] = {
+    Qt.Key.Key_V: ToolType.SELECT,
     Qt.Key.Key_A: ToolType.ARROW,
     Qt.Key.Key_R: ToolType.RECT,
     Qt.Key.Key_C: ToolType.CIRCLE,
@@ -80,7 +81,7 @@ _KEY_TOOL: dict[int, ToolType] = {
     Qt.Key.Key_H: ToolType.HIGHLIGHT,
 }
 
-_MIN_PIXELS = 4   # minimum bounding box size to commit an object
+_MIN_PIXELS = 4
 
 
 # ── Canvas state ──────────────────────────────────────────────────────────────
@@ -161,6 +162,9 @@ class AnnotationCanvas(QWidget):
     def objects(self) -> list[AnnotationObject]:
         return list(self._objects)
 
+    def has_annotations(self) -> bool:
+        return bool(self._objects or (self._text_input and self._text_input.text().strip()))
+
     def render_final(self) -> QPixmap:
         """Return the screenshot with all annotations baked in at full resolution.
 
@@ -185,12 +189,12 @@ class AnnotationCanvas(QWidget):
         img_h = self._pixmap.height() / dpr
 
         PAD = 80
-        sx  = (self.width()  - PAD) / max(img_w, 1)
-        sy  = (self.height() - PAD) / max(img_h, 1)
-        self._scale = min(sx, sy)
+        sx = max(1, self.width() - PAD) / max(img_w, 1)
+        sy = max(1, self.height() - PAD) / max(img_h, 1)
+        self._scale = min(sx, sy, 1.0)
 
-        draw_w = int(img_w * self._scale)
-        draw_h = int(img_h * self._scale)
+        draw_w = max(1, round(img_w * self._scale))
+        draw_h = max(1, round(img_h * self._scale))
         ox = (self.width()  - draw_w) // 2
         oy = (self.height() - draw_h) // 2
         self._image_rect = QRect(ox, oy, draw_w, draw_h)
@@ -218,7 +222,7 @@ class AnnotationCanvas(QWidget):
 
     def _update_cursor(self, ipos: QPoint) -> None:
         """Stage 8: update mouse cursor based on what is under ipos (image-space)."""
-        if self._state == _State.SELECTED and self._selected is not None:
+        if self._tool == ToolType.SELECT and self._state == _State.SELECTED and self._selected is not None:
             handle = self._selected.hit_handle(ipos)
             if handle:
                 self.setCursor(_HANDLE_CURSORS[handle])
@@ -392,7 +396,7 @@ class AnnotationCanvas(QWidget):
             self.update()
             return
 
-        if self._state in (_State.SELECTED, _State.IDLE):
+        if self._tool == ToolType.SELECT:
             # --- Stage 8: check for handle hit first ---
             if self._state == _State.SELECTED and self._selected is not None:
                 handle = self._selected.hit_handle(ipos)
@@ -414,14 +418,13 @@ class AnnotationCanvas(QWidget):
                 self._drag_start_w = wpos
                 self._drag_start_i = ipos
                 return
-            if hit:
-                self._selected = hit
-                self._state    = _State.SELECTED
-                self.update()
-                return
-            # Press on empty area — deselect, then start drawing
-            self._selected = None
+            self._selected = hit
+            self._state = _State.SELECTED if hit else _State.IDLE
+            self.update()
+            return
 
+        # Drawing tools can start a new annotation anywhere on the image.
+        self._selected = None
         # ── TEXT tool: open inline input instead of drawing ───────────────
         if self._tool == ToolType.TEXT:
             self._open_text_input(wpos, ipos)
@@ -466,10 +469,7 @@ class AnnotationCanvas(QWidget):
         ipos = self._to_image(wpos)
 
         if self._state == _State.DRAWING and self._preview is not None:
-            if isinstance(self._preview, FreehandObject):
-                self._preview.add_point(ipos)
-            else:
-                self._preview.update_end(ipos)
+            self._preview.update_end(ipos)
             self.update()
 
         elif self._state == _State.MOVING and self._selected is not None:
@@ -500,12 +500,8 @@ class AnnotationCanvas(QWidget):
             return
 
         if self._state == _State.DRAWING and self._preview is not None:
-            br = self._preview.bounding_rect()
-            big_enough = (
-                br.width() >= _MIN_PIXELS or br.height() >= _MIN_PIXELS
-                or isinstance(self._preview, FreehandObject)
-            )
-            if big_enough:
+            self._preview.update_end(self._to_image(event.position().toPoint()))
+            if self._preview.has_geometry(_MIN_PIXELS):
                 self._objects.append(self._preview)
                 self._history.record(self._objects)
                 self._selected = self._preview
@@ -557,7 +553,8 @@ class AnnotationCanvas(QWidget):
         # Escape: deselect first; if nothing to deselect → bubble to EditorWindow
         if key == Qt.Key.Key_Escape:
             if self._state in (_State.MOVING, _State.RESIZING) and self._gesture_changed:
-                self._history.record(self._objects)
+                self._objects = self._history.current()
+                self._active_handle = None
             if self._selected or self._state != _State.IDLE or self._preview:
                 self._selected = None
                 self._state    = _State.IDLE
@@ -620,7 +617,7 @@ class AnnotationCanvas(QWidget):
         p.scale(self._scale, self._scale)
 
         for obj in self._objects:
-            obj.paint(p, selected=(obj is self._selected))
+            obj.paint(p, selected=(self._tool == ToolType.SELECT and obj is self._selected))
 
         if self._preview is not None:
             self._preview.paint(p, selected=False)

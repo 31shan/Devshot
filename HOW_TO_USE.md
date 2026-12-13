@@ -2,12 +2,14 @@
 
 ## Start and capture
 
-On Windows, open the x64 beta MSI. Once Devshot opens, optionally enable
+Download your installer from [Install and run](README.md#install-and-run).
+
+On Windows, open `Devshot-windows-x64-Setup.msi`. Once Devshot opens, optionally enable
 **Start with Windows** and choose **Run in background**. Open **Devshot** from
 the Desktop, Start menu, or tray menu to change the setting or uninstall.
 Windows may place the tray icon under the arrow near the clock.
 
-On Linux, run `sh ./Devshot-1.0.0-linux-x86_64-Setup.run` from the download
+On Linux, run `sh ./Devshot-linux-x86_64-Setup.run` from the download
 folder. Devshot opens after setup. **Start at login** is off by default.
 **Run in background** hides the window. Reopen it from the applications menu,
 Desktop shortcut (if supported), or tray. Use **Copy capture shortcut command**
@@ -28,17 +30,20 @@ Your PNG exports under `~/devshots/` stay on disk.
 
 ## Select a region
 
-On Windows and X11, a dimmed overlay opens with a centered default selection.
+On Windows and X11, put the pointer on the monitor you want to start from before
+using the shortcut. Devshot dims all displays and starts the selection on that
+monitor. Drag or hold an arrow to extend the selection onto another display.
+Pixels keep their native resolution, and gaps between displays appear transparent.
 Drag outside it to draw a new region; drag inside to move it; drag any of eight
 handles to resize. The desktop image stays frozen while you choose.
 
 | Keys | Selection action |
 | --- | --- |
-| Arrow | Expand the corresponding edge (5 logical pixels/tick) |
+| Arrow | Expand the corresponding edge by 2 physical pixels. Hold to accelerate to a steady top speed. |
 | Two arrows | Expand both corresponding edges |
 | Shift+arrow | Shrink the corresponding edge |
 | Ctrl+arrow | Move the whole selection |
-| Ctrl+Shift+arrow | Shrink faster (20 logical pixels/tick) |
+| Ctrl+Shift+arrow | Shrink at twice the normal step size |
 | Enter | Confirm and open the annotation editor |
 | Esc | Cancel capture |
 
@@ -50,8 +55,9 @@ in Devshot's editor, without Devshot's keyboard-selection overlay.
 
 Choose a toolbar button or press **R** rectangle, **C** ellipse, **A** arrow,
 **L** line, **F** pen, **T** text, **B** blur, or **H** highlight.
-Click-drag to draw shapes. Click an annotation once to select it, then drag it
-to move. Its selection ring and handles are not included in exports.
+Click-drag to draw shapes, including over existing annotations. Press **V** or
+choose **Select**, then click an annotation to select it. Drag the selected
+annotation to move it. Exports exclude selection rings and handles.
 
 Drag handles to resize rectangles, ellipses, arrows, lines, blur, and highlights.
 For arrows/lines, left-side handles move the start and right-side handles move
@@ -67,7 +73,8 @@ drag is one change. New changes after undo discard the redo branch. History is
 limited to 100 changes and is discarded when the editor closes.
 
 Select an annotation and press **Delete** or **Backspace** to remove it.
-**Escape** deselects first; when nothing is selected, it closes without export.
+**Escape** cancels an active drag or deselects. Press it again to close.
+Closing prompts for confirmation if you have unexported annotations.
 
 ## Copy and save
 
@@ -102,5 +109,5 @@ hidden after editing; capturing from a visible launcher restores it.
 - **Missing Linux Qt libraries:** see the Debian/Ubuntu runtime packages in README.
 - **Clipboard:** keep Devshot running while pasting on Linux; clipboard persistence
   after the owning application exits depends on the desktop clipboard manager.
-- **Wrong monitor:** direct capture currently uses the primary monitor. Wayland
-  capture choices are provided by the desktop portal.
+- **Wrong starting monitor:** move the pointer to the desired display before
+  starting capture. On Wayland, choose the monitor in the desktop portal.

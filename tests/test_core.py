@@ -1,16 +1,17 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.support import image
 from PySide6.QtCore import QPoint, QRect
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPixmap
 
 from devshot.core.export import save_png
 from devshot.core.history import AnnotationHistory
-from devshot.core.objects import ArrowObject, FreehandObject, LineObject, RectObject
-from devshot.core.screenshot import ScreenshotEngine
+from devshot.core.blur import _pillow_blur
+from devshot.core.objects import ArrowObject, BlurObject, FreehandObject, LineObject, RectObject, TextObject
+from devshot.core.screenshot import DesktopSnapshot, ScreenFrame, ScreenshotEngine
 
 
 class GeometryTests(unittest.TestCase):
@@ -37,6 +38,55 @@ class GeometryTests(unittest.TestCase):
     def test_crop_rejects_empty_region(self):
         with self.assertRaises(ValueError):
             ScreenshotEngine.crop_region(image(), QRect(500, 500, 10, 10))
+
+    def test_crop_includes_fractional_right_and_bottom_edges(self):
+        result = ScreenshotEngine.crop_region(image(dpr=1.25), QRect(3, 3, 2, 2))
+        self.assertEqual((result.width(), result.height()), (4, 4))
+
+    def test_grab_uses_the_screen_under_the_pointer(self):
+        secondary = Mock()
+        primary = Mock()
+        native = image(dpr=1.25)
+        secondary.grabWindow.return_value = native
+        with patch("devshot.core.screenshot.QGuiApplication.screenAt", return_value=secondary), \
+             patch("devshot.core.screenshot.QGuiApplication.primaryScreen", return_value=primary):
+            self.assertIs(ScreenshotEngine.grab_fullscreen(), native)
+        secondary.grabWindow.assert_called_once_with(0)
+        primary.grabWindow.assert_not_called()
+
+    def test_desktop_crop_stitches_mixed_dpi_frames_with_native_pixels(self):
+        primary = ScreenFrame(Mock(), QRect(0, 0, 200, 160), image())
+        secondary = ScreenFrame(Mock(), QRect(-200, 20, 160, 128), image("red", dpr=1.25))
+        desktop = DesktopSnapshot((primary, secondary))
+        crop, screen = desktop.crop(QRect(-10, 10, 20, 30))
+        self.assertIs(screen, primary.screen)
+        self.assertEqual((crop.width(), crop.height()), (20, 30))
+        pixels = crop.toImage()
+        self.assertEqual(pixels.pixelColor(0, 9).alpha(), 0)
+        self.assertEqual(pixels.pixelColor(9, 10), QColor("red"))
+        self.assertEqual(pixels.pixelColor(10, 10), QColor("white"))
+        crop, screen = desktop.crop(QRect(-10, 20, 10, 20))
+        self.assertIs(screen, secondary.screen)
+        self.assertEqual(crop.devicePixelRatio(), 1.25)
+
+    def test_text_box_fits_long_and_wide_glyphs(self):
+        obj = TextObject(QPoint(5, 5), "WWWWWWWW " * 6)
+        width = QFontMetrics(obj._font).horizontalAdvance(obj.text)
+        self.assertGreater(width, 600)
+        self.assertGreaterEqual(obj.bounding_rect().width(), width)
+
+    def test_blur_that_crosses_an_edge_does_not_stretch_the_tile(self):
+        source_image = QImage(100, 40, QImage.Format.Format_RGB32)
+        for x in range(source_image.width()):
+            for y in range(source_image.height()):
+                source_image.setPixelColor(x, y, QColor(2 * x, 2 * x, 2 * x))
+        source = QPixmap.fromImage(source_image)
+        blur = BlurObject(source, QPoint(70, 5), QPoint(115, 34))
+        actual = source.copy()
+        with QPainter(actual) as painter:
+            blur.paint(painter)
+        expected = _pillow_blur(source, QRect(70, 5, 30, 30), radius=blur.BLUR_RADIUS).toImage()
+        self.assertEqual(actual.copy(QRect(70, 5, 30, 30)).toImage(), expected)
 
 
 class HistoryTests(unittest.TestCase):

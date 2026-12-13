@@ -12,8 +12,8 @@ application-menu entry and optional Desktop shortcut. Starting at sign-in is
 off by default and the desktop owns the global capture shortcut.
 
 Windows retains Ctrl+Alt+S. Linux uses a desktop custom shortcut invoking
-`Devshot --capture`, avoiding privileged keyboard hooks. X11 uses direct primary
-monitor capture. Wayland uses the user-approved screenshot portal and the
+`Devshot --capture`, avoiding privileged keyboard hooks. Windows and X11
+start selection under the pointer and support regions spanning displays. Wayland uses the screenshot portal and the
 desktop's selection UI. Portal availability and options vary by desktop.
 
 ## Changes from the prototype
@@ -79,6 +79,12 @@ Record OS, desktop/session, monitor scaling, result, and any error for each run.
 
 - [ ] Windows: capture from another app with Ctrl+Alt+S; confirm focus and clipboard paste.
 - [ ] Windows: 100% and fractional scaling; selection matches saved physical pixels.
+- [ ] Windows/X11: capture from each display, including a secondary display
+      with a different scale or negative origin. Confirm the editor opens on
+      the captured display and the exported region matches the selection.
+- [ ] Windows/X11: hold an arrow until the selection crosses a monitor edge,
+      then export one PNG. Check that the ramp resets after releasing the key
+      and that the two displays meet at the expected pixel boundary.
 - [ ] Windows MSI: install in a standard account without Python, open from
       both shortcuts, enter background mode, and capture while tray-only.
 - [ ] Windows MSI: test startup off and on across sign-in, then uninstall
@@ -99,12 +105,14 @@ Record OS, desktop/session, monitor scaling, result, and any error for each run.
 The owner will configure the remote and push. Choose repository visibility and
 the application source license before public distribution. Keep personal
 screenshots and virtual environments out of commits. Push the reviewed source,
-let both native CI jobs finish, then tag `v1.0.0` only
-after the desktop checks above. Attach the native archives/checksums and these
-release notes to a GitHub release. Do not claim untested desktops as supported.
+let both native CI jobs finish, then push a stable version tag such as `v1.0.0`
+after the desktop checks above. The tag must match the version in the app.
+The tag workflow publishes both tested installers and their SHA-256 checksums
+to GitHub Releases. The README downloads use stable asset names. Put the updated
+README on the default branch so visitors see those links on the repository page.
 
 ## Deferred
 
-Mixed-monitor selection, text/freehand resize, color/stroke controls, native
+Text/freehand resize, color/stroke controls, native
 Wayland shortcut registration, signing/updater, packaging for other
 architectures, and all remote/AI features.

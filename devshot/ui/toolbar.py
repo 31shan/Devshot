@@ -36,6 +36,7 @@ _FONT    = "Segoe UI"
 # (ToolType, symbol, shortcut key, tooltip, enabled-in-stage)
 
 _TOOLS: list[tuple[ToolType, str, str, str, bool]] = [
+    (ToolType.SELECT,    "↖",  "V", "Select, move, or resize", True),
     (ToolType.RECT,      "▭",  "R", "Rectangle",        True),
     (ToolType.CIRCLE,    "◯",  "C", "Circle / Ellipse", True),
     (ToolType.ARROW,     "↗",  "A", "Arrow",            True),
@@ -77,8 +78,8 @@ class AnnotationToolbar(QWidget):
         )
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(20, 8, 20, 8)
-        row.setSpacing(16)
+        row.setContentsMargins(16, 8, 16, 8)
+        row.setSpacing(12)
 
         tools = QHBoxLayout()
         tools.setSpacing(4)
@@ -90,7 +91,7 @@ class AnnotationToolbar(QWidget):
                 description += " — drag on the image to highlight an area"
             btn.setToolTip(description)
             btn.setAccessibleName(tip)
-            btn.setFixedSize(46, 34)
+            btn.setFixedSize(42, 34)
             btn.setFont(QFont(_FONT, 9, QFont.Weight.Bold))
             btn.setCheckable(True)
             btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)

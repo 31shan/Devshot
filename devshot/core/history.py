@@ -2,7 +2,7 @@
 
 from copy import copy
 
-from PySide6.QtCore import QPoint, QPointF, QRect
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF
 from PySide6.QtGui import QColor, QFont
 
 from devshot.core.objects import BlurObject
@@ -13,7 +13,7 @@ def clone_objects(objects: list) -> list:
     for obj in objects:
         cloned = copy(obj)
         for key, value in vars(obj).items():
-            if isinstance(value, (QPoint, QPointF, QRect, QColor, QFont)):
+            if isinstance(value, (QPoint, QPointF, QRect, QRectF, QColor, QFont)):
                 setattr(cloned, key, type(value)(value))
             elif isinstance(value, list):
                 setattr(cloned, key, [copy(item) for item in value])
@@ -42,6 +42,9 @@ class AnnotationHistory:
         if self._index == 0:
             return None
         self._index -= 1
+        return clone_objects(self._states[self._index])
+
+    def current(self) -> list:
         return clone_objects(self._states[self._index])
 
     def redo(self) -> list | None:

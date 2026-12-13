@@ -11,12 +11,14 @@ import enum
 import math
 
 from devshot.core.blur import _pillow_blur
+from devshot.core.screenshot import physical_rect
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QFontMetrics,
     QPainter,
     QPainterPath,
     QPen,
@@ -129,6 +131,10 @@ class AnnotationObject:
         return self.bounding_rect().adjusted(
             -margin, -margin, margin, margin
         ).contains(pos)
+
+    def has_geometry(self, minimum_size: int) -> bool:
+        rect = self.bounding_rect()
+        return rect.width() >= minimum_size and rect.height() >= minimum_size
 
     def _pen(self) -> QPen:
         return QPen(
@@ -276,6 +282,10 @@ class LineObject(AnnotationObject):
         self._start = QPoint(start)
         self._end   = QPoint(end)
 
+    def has_geometry(self, minimum_size: int) -> bool:
+        delta = self._end - self._start
+        return max(abs(delta.x()), abs(delta.y())) >= minimum_size
+
     def bounding_rect(self) -> QRect:
         return QRect(self._start, self._end).normalized()
 
@@ -320,6 +330,10 @@ class ArrowObject(AnnotationObject):
         super().__init__()
         self._start = QPoint(start)
         self._end   = QPoint(end)
+
+    def has_geometry(self, minimum_size: int) -> bool:
+        delta = self._end - self._start
+        return max(abs(delta.x()), abs(delta.y())) >= minimum_size
 
     def bounding_rect(self) -> QRect:
         pad = self._HEAD_LEN + 4
@@ -414,6 +428,8 @@ class FreehandObject(AnnotationObject):
         return False   # Freehand strokes: move only, no resize handles
 
     def add_point(self, pt: QPoint) -> None:
+        if self._pts[-1] == QPointF(pt):
+            return
         self._pts.append(QPointF(pt))
         # Expand integer bbox for hit-testing
         self._bbox = self._bbox.united(QRect(pt, QSize(1, 1)))
@@ -448,6 +464,9 @@ class FreehandObject(AnnotationObject):
         pad = self.stroke + 2
         return self._bbox.adjusted(-pad, -pad, pad, pad)
 
+    def has_geometry(self, minimum_size: int) -> bool:
+        return len(self._pts) > 1
+
     def paint(self, p: QPainter, selected: bool = False) -> None:
         if len(self._pts) < 2:
             return
@@ -470,8 +489,7 @@ class FreehandObject(AnnotationObject):
         self._path = None  # invalidate
 
     def update_end(self, pos: QPoint) -> None:
-        # Freehand grows via add_point(); update_end() is unused but required
-        pass
+        self.add_point(pos)
 
 
 # ── Stage 6: Text object ──────────────────────────────────────────────────────
@@ -483,7 +501,7 @@ class TextObject(AnnotationObject):
     a scale transform, the text appears proportionally in the editor and
     exports at the same relative size in the final PNG.
 
-    ``text`` may contain newlines; drawText with TextWordWrap handles them.
+    ``text`` may contain explicit line breaks.
     """
 
     DEFAULT_FONT_SIZE = 20   # image-pixel font size
@@ -508,14 +526,9 @@ class TextObject(AnnotationObject):
     # ── Geometry ──────────────────────────────────────────────────────────
 
     def bounding_rect(self) -> QRect:
-        """Approximate bounding box based on text length."""
-        if not self.text:
-            return QRect(self._pos, QSize(60, self.font_size + 8))
-        lines     = self.text.split("\n")
-        max_chars = max(len(ln) for ln in lines)
-        w = min(int(max_chars * self.font_size * 0.62), 600)
-        h = len(lines) * (self.font_size + 4) + 8
-        return QRect(self._pos, QSize(max(w, 60), max(h, self.font_size + 8)))
+        """Measure the same unwrapped text layout used by the painter."""
+        size = QFontMetrics(self._font).size(Qt.TextFlag.TextExpandTabs, self.text)
+        return QRect(self._pos, size.expandedTo(QSize(60, self.font_size + 8)))
 
     # ── Paint ─────────────────────────────────────────────────────────────
 
@@ -525,20 +538,22 @@ class TextObject(AnnotationObject):
         p.save()
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.setFont(self._font)
+        rect = self.bounding_rect()
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextExpandTabs
 
         # Drop shadow for readability on any background
         p.setPen(QPen(QColor(0, 0, 0, 160)))
         p.drawText(
-            self.bounding_rect().translated(1, 1),
-            Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+            rect.translated(1, 1),
+            flags,
             self.text,
         )
 
         # Main text in accent colour
         p.setPen(QPen(self.color))
         p.drawText(
-            self.bounding_rect(),
-            Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+            rect,
+            flags,
             self.text,
         )
         p.restore()
@@ -578,6 +593,7 @@ class BlurObject(AnnotationObject):
         self._start  = QPoint(start)
         self._end    = QPoint(end)
         self._tile: QPixmap | None = None
+        self._tile_rect = QRectF()
         self._tile_dirty = True
 
     # ── Internal ──────────────────────────────────────────────────────────
@@ -593,18 +609,16 @@ class BlurObject(AnnotationObject):
         if r.width() < 4 or r.height() < 4:
             self._tile = None
             return
-        dpr   = self._source.devicePixelRatio()
-        phys  = QRect(
-            int(r.x() * dpr), int(r.y() * dpr),
-            int(r.width() * dpr), int(r.height() * dpr),
-        )
-        # Clamp to actual pixmap bounds
+        dpr = self._source.devicePixelRatio()
         bounds = QRect(0, 0, self._source.width(), self._source.height())
-        phys   = phys.intersected(bounds)
-        if phys.width() < 1 or phys.height() < 1:
+        phys = physical_rect(r, dpr).intersected(bounds)
+        if phys.isEmpty():
             self._tile = None
             return
-        self._tile = _pillow_blur(self._source, phys, radius=self.BLUR_RADIUS)
+        self._tile = _pillow_blur(self._source, phys, radius=round(self.BLUR_RADIUS * dpr))
+        self._tile_rect = QRectF(
+            phys.x() / dpr, phys.y() / dpr, phys.width() / dpr, phys.height() / dpr
+        )
 
     # ── Geometry ──────────────────────────────────────────────────────────
 
@@ -626,9 +640,10 @@ class BlurObject(AnnotationObject):
             self._bake()
         p.save()
         if self._tile and not self._tile.isNull():
+            p.setClipRect(r)
             p.drawPixmap(
-                r, self._tile,
-                QRect(0, 0, self._tile.width(), self._tile.height()),
+                self._tile_rect, self._tile,
+                QRectF(0, 0, self._tile.width(), self._tile.height()),
             )
         else:
             # Ultimate fallback: opaque dark fill so something visible appears

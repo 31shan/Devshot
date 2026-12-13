@@ -1,54 +1,31 @@
-"""Full-screen dimmed overlay for region selection (Stages 1, 2 + HiDPI fix).
+"""Keyboard and mouse region selection across the frozen desktop."""
 
-Keyboard controls (active once a selection exists):
-  Arrow keys (single)           → expand the corresponding edge outward
-  Shift + arrow                 → shrink the corresponding edge inward
-  Two arrows held together      → expand/shrink the matching corner
-  Ctrl + arrow                  → move the whole selection box
-  Ctrl + Shift + arrow          → shrink using _STEP_FAST instead of _STEP_NORMAL
-  Enter                         → confirm selection
-  Esc                           → cancel / close overlay
-"""
+from time import monotonic
 
-import enum
-
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (
-    QBrush,
-    QColor,
-    QFont,
-    QPainter,
-    QPen,
-    QPixmap,
-    QRegion,
-)
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QMouseEvent, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
-
-# ── Configurable step sizes ───────────────────────────────────────────────────
-
-_STEP_NORMAL: int = 5    # px per timer tick for regular arrow-key movement
-_STEP_FAST: int   = 20   # px per timer tick when Ctrl is held
-
-# How often the repeat-tick fires while keys are held (ms).
-# Lower → smoother/faster feel; raise if you want slower repeat.
-_KEY_REPEAT_MS: int = 16  # ~60 fps
+from devshot.core.screenshot import DesktopSnapshot, ScreenFrame
+from devshot.utils.focus import activate_window
 
 
-# ── Visual constants ──────────────────────────────────────────────────────────
+_LEFT = Qt.Key.Key_Left
+_RIGHT = Qt.Key.Key_Right
+_UP = Qt.Key.Key_Up
+_DOWN = Qt.Key.Key_Down
+_ARROWS = {_LEFT, _RIGHT, _UP, _DOWN}
+_FIRST_STEP = 2
+_MAX_STEP = 64
+_ACCELERATION_MS = 1200
+_REPEAT_DELAY_MS = 180
+_REPEAT_INTERVAL_MS = 16
+_MIN_SIZE = 20
 
-_DIM_COLOR    = QColor(0, 0, 0, 130)
-_BORDER_COLOR = QColor("#C0392B")
-_HANDLE_FILL  = QColor("#C0392B")
-_HANDLE_BORDER = QColor("#ffffff")
-_LABEL_BG     = QColor(0, 0, 0, 170)
-_HINT_BG      = QColor(0, 0, 0, 150)
-_TEXT_COLOR   = QColor("#f0f0f0")
-_HANDLE_SIZE  = 9                        # px, square
-
-_HANDLE_KEYS = ["tl", "tc", "tr", "ml", "mr", "bl", "bc", "br"]
-
-_HANDLE_CURSORS = {
+_DIM = QColor(0, 0, 0, 130)
+_ACCENT = QColor("#c0392b")
+_HANDLE_SIZE = 9
+_CURSORS = {
     "tl": Qt.CursorShape.SizeFDiagCursor,
     "br": Qt.CursorShape.SizeFDiagCursor,
     "tr": Qt.CursorShape.SizeBDiagCursor,
@@ -59,426 +36,317 @@ _HANDLE_CURSORS = {
     "mr": Qt.CursorShape.SizeHorCursor,
 }
 
-_ARROW_KEYS = {
-    Qt.Key.Key_Left,
-    Qt.Key.Key_Right,
-    Qt.Key.Key_Up,
-    Qt.Key.Key_Down,
-}
 
-_KEY_NAMES = {
-    Qt.Key.Key_Left: "Left",
-    Qt.Key.Key_Right: "Right",
-    Qt.Key.Key_Up: "Up",
-    Qt.Key.Key_Down: "Down",
-}
+def _repeat_step(elapsed_ms: float) -> int:
+    progress = min(1.0, max(0.0, (elapsed_ms - _REPEAT_DELAY_MS) / _ACCELERATION_MS))
+    return round(_FIRST_STEP * (_MAX_STEP / _FIRST_STEP) ** progress)
 
 
-class _State(enum.Enum):
-    IDLE      = "idle"
-    SELECTING = "selecting"
-    SELECTED  = "selected"
+def _shrink_edges(first: int, last: int, start_step: int, end_step: int) -> tuple[int, int]:
+    available = max(0, last - first + 1 - _MIN_SIZE)
+    total = start_step + end_step
+    if total > available:
+        start_step = available * start_step // total
+        end_step = available - start_step
+    return first + start_step, last - end_step
 
 
-# ── Overlay window ────────────────────────────────────────────────────────────
-
-class OverlayWindow(QWidget):
-    """Full-screen selection overlay.
-
-    Signals:
-        region_selected(QRect)  – normalised screen rect the user confirmed.
-        cancelled()             – user pressed Esc without confirming.
-    """
+class DesktopOverlay(QObject):
+    """One native-pixel selection shared by the overlay windows."""
 
     region_selected = Signal(QRect)
-    cancelled       = Signal()
+    cancelled = Signal()
 
-    def __init__(self, screen_pixmap: QPixmap) -> None:
-        super().__init__()
-        self._pixmap    = screen_pixmap
-        self._state     = _State.IDLE
-        self._sel       = QRect()
-        self._drag_start   = QPoint()
-        self._active_handle: str | None = None
-        self._completed = False
-        self._drag_origin  = QRect()
-
-        # Keyboard state ──────────────────────────────────────────────────────
-        # Set of currently held arrow-key Qt.Key values
-        self._held_keys: set[Qt.Key] = set()
-        # QTimer drives smooth repeat while keys are held
+    def __init__(self, snapshot: DesktopSnapshot, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.snapshot = snapshot
+        self._finished = False
+        self._drawing = False
+        self._handle: str | None = None
+        self._mouse_start = QPoint()
+        self._drag_origin = QRect()
+        self._held_keys: dict[int, float] = {}
+        self._ctrl = self._shift = False
         self._key_timer = QTimer(self)
-        self._key_timer.setInterval(_KEY_REPEAT_MS)
-        self._key_timer.timeout.connect(self._on_key_tick)
-        # Modifier flags — tracked via keyPress/Release events
-        # Shift = shrink mode  |  Ctrl = move whole box  |  no Alt (clashes with browser)
-        self._ctrl_held  = False
-        self._shift_held = False
+        self._key_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._key_timer.timeout.connect(self._repeat_keys)
 
-        self._setup_window()
-        self._spawn_default_selection()
-
-    # ── Setup ─────────────────────────────────────────────────────────────
-
-    def _setup_window(self) -> None:
-        # No Qt.WindowType.Tool here — on Windows that flag explicitly prevents
-        # the window from becoming the foreground window, which would break
-        # keyboard focus entirely.  We hide from the taskbar via a parent
-        # reference or simply accept a brief taskbar entry during capture.
-        flags = (
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
+        start_rect = snapshot.frames[0].native_rect
+        width = max(1, int(start_rect.width() * 0.4))
+        height = max(1, int(start_rect.height() * 0.4))
+        self.selection = QRect(
+            start_rect.x() + (start_rect.width() - width) // 2,
+            start_rect.y() + (start_rect.height() - height) // 2, width, height,
         )
-        self.setWindowFlags(flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._windows = [
+            OverlayWindow(self, frame, index == 0)
+            for index, frame in enumerate(snapshot.frames)
+        ]
+        for frame in snapshot.frames:
+            frame.screen.geometryChanged.connect(self.cancel)
+        QApplication.instance().screenRemoved.connect(self.cancel)
+
+    @property
+    def selecting(self) -> bool:
+        return self._drawing
+
+    def show(self) -> None:
+        for window in reversed(self._windows):
+            window.showFullScreen()
+
+    def activate(self) -> None:
+        if self._windows and not any(window.isActiveWindow() for window in self._windows):
+            activate_window(self._windows[0])
+
+    def cancel(self) -> None:
+        if self._dismiss():
+            self.cancelled.emit()
+
+    def _dismiss(self) -> bool:
+        if self._finished:
+            return False
+        self._finished = True
+        self.reset_keys()
+        for window in self._windows:
+            window.hide()
+            window.deleteLater()
+        self._windows.clear()
+        return True
+
+    def _set_selection(self, rect: QRect) -> None:
+        previous = self.selection
+        if previous == rect:
+            return
+        self.selection = rect
+        for window in self._windows:
+            window.selection_changed(previous, rect)
+
+    def _repaint(self) -> None:
+        for window in self._windows:
+            window.update()
+
+    def pointer_press(self, pos: QPoint, handle: str | None) -> None:
+        self.reset_keys()
+        self._mouse_start = pos
+        self._drag_origin = self.selection
+        self._handle = handle or ("move" if self.selection.contains(pos) else None)
+        if self._handle is None:
+            self._drawing = True
+            self._set_selection(QRect(pos, pos).intersected(self.snapshot.bounds))
+            self._repaint()
+
+    def pointer_move(self, pos: QPoint) -> None:
+        delta = pos - self._mouse_start
+        if self._drawing:
+            self._set_selection(QRect(self._mouse_start, pos).normalized().intersected(self.snapshot.bounds))
+        elif self._handle == "move":
+            self._set_selection(self._move_rect(self._drag_origin, delta.x(), delta.y()))
+        elif self._handle is not None:
+            rect = QRect(self._drag_origin)
+            if "l" in self._handle:
+                rect.setLeft(rect.left() + delta.x())
+            if "r" in self._handle:
+                rect.setRight(rect.right() + delta.x())
+            if "t" in self._handle:
+                rect.setTop(rect.top() + delta.y())
+            if "b" in self._handle:
+                rect.setBottom(rect.bottom() + delta.y())
+            self._set_selection(rect.normalized().intersected(self.snapshot.bounds))
+
+    def pointer_release(self, pos: QPoint) -> None:
+        self.pointer_move(pos)
+        self._handle = None
+        if self._drawing:
+            self._drawing = False
+            if self.selection.width() <= 4 or self.selection.height() <= 4:
+                self._set_selection(QRect())
+            self._repaint()
+
+    def _move_rect(self, rect: QRect, dx: int, dy: int) -> QRect:
+        bounds = self.snapshot.bounds
+        dx = max(bounds.left() - rect.left(), min(dx, bounds.right() - rect.right()))
+        dy = max(bounds.top() - rect.top(), min(dy, bounds.bottom() - rect.bottom()))
+        return rect.translated(dx, dy)
+
+    def key_press(self, key: int, modifiers: Qt.KeyboardModifier) -> None:
+        self._ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier) or key == Qt.Key.Key_Control
+        self._shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier) or key == Qt.Key.Key_Shift
+        if key == Qt.Key.Key_Escape:
+            self.cancel()
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not self._drawing and any(self.selection.intersects(f.native_rect) for f in self.snapshot.frames):
+                if self._dismiss():
+                    self.region_selected.emit(self.selection)
+        elif key in _ARROWS and key not in self._held_keys and self.selection.isValid() and not self._drawing:
+            self._held_keys[key] = monotonic()
+            self._step_selection({key: _FIRST_STEP})
+            if not self._key_timer.isActive():
+                self._key_timer.start(_REPEAT_DELAY_MS)
+
+    def key_release(self, key: int) -> None:
+        if key == Qt.Key.Key_Control:
+            self._ctrl = False
+        elif key == Qt.Key.Key_Shift:
+            self._shift = False
+        elif key in _ARROWS:
+            self._held_keys.pop(key, None)
+            if not self._held_keys:
+                self._key_timer.stop()
+
+    def reset_keys(self) -> None:
+        self._key_timer.stop()
+        self._held_keys.clear()
+        self._ctrl = self._shift = False
+
+    def _repeat_keys(self) -> None:
+        if self._key_timer.interval() != _REPEAT_INTERVAL_MS:
+            self._key_timer.setInterval(_REPEAT_INTERVAL_MS)
+        now = monotonic()
+        steps = {}
+        for key, pressed_at in self._held_keys.items():
+            held_ms = (now - pressed_at) * 1000
+            if held_ms >= _REPEAT_DELAY_MS:
+                steps[key] = _repeat_step(held_ms)
+        if steps:
+            self._step_selection(steps)
+
+    def _step_selection(self, steps: dict[int, int]) -> None:
+        left, right = steps.get(_LEFT, 0), steps.get(_RIGHT, 0)
+        up, down = steps.get(_UP, 0), steps.get(_DOWN, 0)
+        rect = self.selection
+        if self._shift:
+            multiplier = 2 if self._ctrl else 1
+            x1, x2 = _shrink_edges(rect.left(), rect.right(), left * multiplier, right * multiplier)
+            y1, y2 = _shrink_edges(rect.top(), rect.bottom(), up * multiplier, down * multiplier)
+            updated = QRect(QPoint(x1, y1), QPoint(x2, y2))
+        elif self._ctrl:
+            updated = self._move_rect(rect, right - left, down - up)
+        else:
+            updated = rect.adjusted(-left, -up, right, down).intersected(self.snapshot.bounds)
+        self._set_selection(updated)
+
+
+class OverlayWindow(QWidget):
+    """Render the shared selection in one screen's logical coordinates."""
+
+    def __init__(self, desktop: DesktopOverlay, frame: ScreenFrame, show_hints: bool) -> None:
+        super().__init__()
+        self._desktop = desktop
+        self._frame = frame
+        self._show_hints = show_hints
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        screen = QApplication.primaryScreen()
-        geo    = screen.geometry()
-        self.setGeometry(geo)
-        self.move(geo.topLeft())
+        self.setScreen(frame.screen)
+        self.setGeometry(frame.geometry)
 
-    def _spawn_default_selection(self) -> None:
-        """Place a default selection (40 % of screen) centred on the overlay.
+    def selection_changed(self, previous: QRect, current: QRect) -> None:
+        previous_local = self._frame.overlay_rect(previous).toAlignedRect() if previous.isValid() else QRect()
+        current_local = self._frame.overlay_rect(current).toAlignedRect() if current.isValid() else QRect()
+        if previous_local.isValid() or current_local.isValid():
+            self.update(previous_local.united(current_local).adjusted(-12, -40, 160, 12))
 
-        This gives the user an immediate target to refine with arrow keys
-        without needing a mouse drag first.
-        """
-        screen = QApplication.primaryScreen()
-        geo    = screen.geometry()
-        w = int(geo.width()  * 0.40)
-        h = int(geo.height() * 0.40)
-        x = (geo.width()  - w) // 2
-        y = (geo.height() - h) // 2
-        self._sel   = QRect(x, y, w, h)
-        self._state = _State.SELECTED
+    def _native_point(self, event: QMouseEvent) -> QPoint:
+        if QRectF(self.rect()).contains(event.position()):
+            return self._frame.native_point(event.position())
+        # Qt keeps sending drag events to the screen where the press started.
+        # Use the cursor's actual screen to map the position at its own scale.
+        cursor = QCursor.pos()
+        for frame in self._desktop.snapshot.frames:
+            if frame.geometry.contains(cursor):
+                return frame.native_point(cursor - frame.geometry.topLeft())
+        return self._frame.native_point(event.position())
 
-    # ── Handle helpers ────────────────────────────────────────────────────
-
-    def _handles(self, rect: QRect) -> dict[str, QRect]:
-        r  = rect.normalized()
-        s  = _HANDLE_SIZE
-        h  = s // 2
-        cx, cy = r.center().x(), r.center().y()
-        return {
-            "tl": QRect(r.left() - h,  r.top() - h,    s, s),
-            "tc": QRect(cx - h,        r.top() - h,    s, s),
-            "tr": QRect(r.right() - h, r.top() - h,    s, s),
-            "ml": QRect(r.left() - h,  cy - h,         s, s),
-            "mr": QRect(r.right() - h, cy - h,         s, s),
-            "bl": QRect(r.left() - h,  r.bottom() - h, s, s),
-            "bc": QRect(cx - h,        r.bottom() - h, s, s),
-            "br": QRect(r.right() - h, r.bottom() - h, s, s),
+    @staticmethod
+    def _handles(rect: QRectF) -> dict[str, QRectF]:
+        x, y = rect.center().x(), rect.center().y()
+        left, right = rect.left(), rect.right()
+        top, bottom = rect.top(), rect.bottom()
+        positions = {
+            "tl": (left, top), "tc": (x, top), "tr": (right, top),
+            "ml": (left, y), "mr": (right, y),
+            "bl": (left, bottom), "bc": (x, bottom), "br": (right, bottom),
         }
+        half = _HANDLE_SIZE / 2
+        return {key: QRectF(px - half, py - half, _HANDLE_SIZE, _HANDLE_SIZE)
+                for key, (px, py) in positions.items()}
 
-    def _hit_handle(self, pos: QPoint) -> str | None:
-        if not self._sel.isValid():
+    def _hit_handle(self, position: QPointF) -> str | None:
+        if not self._desktop.selection.intersects(self._frame.native_rect):
             return None
-        for key, rect in self._handles(self._sel).items():
-            if rect.adjusted(-4, -4, 4, 4).contains(pos):
-                return key
-        return None
+        handles = self._handles(self._frame.overlay_rect(self._desktop.selection))
+        return next((key for key, area in handles.items()
+                     if area.adjusted(-4, -4, 4, 4).contains(position)), None)
 
-    def _inside_sel(self, pos: QPoint) -> bool:
-        return self._sel.normalized().contains(pos)
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
+            self._desktop.pointer_press(self._native_point(event), self._hit_handle(event.position()))
 
-    # ── Resize math (mouse) ───────────────────────────────────────────────
-
-    def _apply_handle_drag(self, handle: str, delta: QPoint) -> None:
-        r  = self._drag_origin
-        l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
-        dx, dy = delta.x(), delta.y()
-        if "l" in handle: l  += dx
-        if "r" in handle: ri += dx
-        if "t" in handle: t  += dy
-        if "b" in handle: b  += dy
-        self._sel = QRect(QPoint(l, t), QPoint(ri, b)).normalized().intersected(self.rect())
-
-    # ── Keyboard resize logic ─────────────────────────────────────────────
-
-    def _on_key_tick(self) -> None:
-        """Called ~60 fps while arrow keys are held; applies one movement step."""
-        if not self._held_keys or self._state != _State.SELECTED:
-            self._key_timer.stop()
-            return
-
-        step = _STEP_FAST if self._ctrl_held and self._shift_held else _STEP_NORMAL
-        left_held  = Qt.Key.Key_Left  in self._held_keys
-        right_held = Qt.Key.Key_Right in self._held_keys
-        up_held    = Qt.Key.Key_Up    in self._held_keys
-        down_held  = Qt.Key.Key_Down  in self._held_keys
-
-        r = self._sel.normalized()
-        l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
-
-        if self._ctrl_held and not self._shift_held:
-            # ── Ctrl alone: move the whole box ─────────────────────────────
-            dx = (-_STEP_NORMAL if left_held else _STEP_NORMAL if right_held else 0)
-            dy = (-_STEP_NORMAL if up_held   else _STEP_NORMAL if down_held  else 0)
-            # Keep the whole box on-screen without changing its size.
-            dx = max(-r.left(), min(dx, self.width()  - 1 - r.right()))
-            dy = max(-r.top(),  min(dy, self.height() - 1 - r.bottom()))
-            self._sel = r.translated(dx, dy)
-        elif self._shift_held:
-            # ── Shift: shrink — each arrow moves that edge INWARD ──────────
-            # Shift+←  → left edge goes right  (shrinks left side)
-            # Shift+→  → right edge goes left  (shrinks right side)
-            # Shift+↑  → top edge goes down    (shrinks top)
-            # Shift+↓  → bottom edge goes up   (shrinks bottom)
-            if left_held:  l  += step
-            if right_held: ri -= step
-            if up_held:    t  += step
-            if down_held:  b  -= step
-            # Enforce minimum so selection can't collapse or invert
-            if ri - l < 20: l, ri = (l + ri - 20) // 2, (l + ri + 20) // 2
-            if b  - t < 20: t, b  = (t + b  - 20) // 2, (t + b  + 20) // 2
-            self._sel = QRect(QPoint(l, t), QPoint(ri, b))
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = self._native_point(event)
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._desktop.pointer_move(pos)
         else:
-            # ── Plain arrows: expand — each arrow moves that edge OUTWARD ──
-            # Diagonal combos (e.g. ↑+←) move the matching corner.
-            if left_held:  l  -= step
-            if right_held: ri += step
-            if up_held:    t  -= step
-            if down_held:  b  += step
-            # Never let an edge leave the screen.
-            l  = max(0, l);  t = max(0, t)
-            ri = min(self.width()  - 1, ri)
-            b  = min(self.height() - 1, b)
-            self._sel = QRect(QPoint(l, t), QPoint(ri, b))
+            handle = self._hit_handle(event.position())
+            cursor = Qt.CursorShape.SizeAllCursor if self._desktop.selection.contains(pos) else Qt.CursorShape.CrossCursor
+            self.setCursor(_CURSORS.get(handle, cursor))
 
-        self.update()
-
-    # ── Mouse events ──────────────────────────────────────────────────────
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
-            return
-        pos = event.position().toPoint()
-        self._drag_start = pos
-
-        if self._state == _State.SELECTED:
-            handle = self._hit_handle(pos)
-            if handle:
-                self._active_handle = handle
-                self._drag_origin   = self._sel.normalized()
-                print(f"[overlay] Mouse handle grabbed: '{handle}'")
-                return
-            if self._inside_sel(pos):
-                self._active_handle = "move"
-                self._drag_origin   = self._sel.normalized()
-                print("[overlay] Mouse move-selection grabbed")
-                return
-            self._active_handle = None
-
-        self._state = _State.SELECTING
-        self._sel   = QRect(pos, QSize(0, 0))
-        self._active_handle = None
-        print(f"[overlay] Mouse drag-selection started at ({pos.x()}, {pos.y()})")
-
-    def mouseMoveEvent(self, event) -> None:
-        pos = event.position().toPoint()
-
-        if self._state == _State.SELECTING:
-            # Always normalize: QRect(p1,p2) is "invalid" when p2 is above/left
-            # of p1, so paintEvent's isValid() guard would hide the drag box.
-            self._sel = QRect(self._drag_start, pos).normalized()
-            self.update()
-            return
-
-        if self._state == _State.SELECTED:
-            if self._active_handle is None:
-                h = self._hit_handle(pos)
-                if h:
-                    self.setCursor(_HANDLE_CURSORS[h])
-                elif self._inside_sel(pos):
-                    self.setCursor(Qt.CursorShape.SizeAllCursor)
-                else:
-                    self.setCursor(Qt.CursorShape.CrossCursor)
-                return
-
-            delta = pos - self._drag_start
-            if self._active_handle == "move":
-                origin = self._drag_origin
-                dx = max(-origin.left(), min(delta.x(), self.width() - 1 - origin.right()))
-                dy = max(-origin.top(), min(delta.y(), self.height() - 1 - origin.bottom()))
-                self._sel = origin.translated(dx, dy)
-            else:
-                self._apply_handle_drag(self._active_handle, delta)
-            self.update()
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
-            return
-        if self._state == _State.SELECTING:
-            r = self._sel.normalized()
-            if r.width() > 4 and r.height() > 4:
-                self._sel   = r  # store canonical (non-inverted) rect
-                self._state = _State.SELECTED
-                print(f"[overlay] Mouse selection created: {r.width()}×{r.height()} at ({r.x()}, {r.y()})")
-            else:
-                self._sel   = QRect()
-                self._state = _State.IDLE
-                self.setCursor(Qt.CursorShape.CrossCursor)
-                print("[overlay] Selection cancelled (drag too small)")
-        elif self._active_handle:
-            print(f"[overlay] Mouse resize complete: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
-        self._active_handle = None
-        self.update()
-
-    # ── Keyboard events ───────────────────────────────────────────────────
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._desktop.pointer_release(self._native_point(event))
 
     def keyPressEvent(self, event) -> None:
-        if event.isAutoRepeat():
-            return  # Our timer owns key repeat, including X11 synthetic repeats.
-        key = event.key()
-
-        # Update modifier flags
-        if key == Qt.Key.Key_Control:
-            self._ctrl_held = True
-            print("[keyboard] Ctrl pressed (fast / move modifier)")
-            return
-        if key == Qt.Key.Key_Shift:
-            self._shift_held = True
-            print("[keyboard] Shift pressed (shrink modifier)")
-            return
-
-        # Escape / Enter ───────────────────────────────────────────────────
-        if key == Qt.Key.Key_Escape:
-            print("[keyboard] Esc pressed — cancelling overlay")
-            self._key_timer.stop()
-            self._held_keys.clear()
-            self.close()
-            return
-
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if self._state == _State.SELECTED and self._sel.isValid():
-                print(f"[keyboard] Enter pressed — confirming selection: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
-                self._key_timer.stop()
-                self._held_keys.clear()
-                self._completed = True
-                self.hide()
-                self.region_selected.emit(self._sel.normalized())
-                self.close()
-            return
-
-        # Arrow keys ───────────────────────────────────────────────────────
-        if key in _ARROW_KEYS and self._state == _State.SELECTED:
-            self._ctrl_held = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
-            self._shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-            self._held_keys.add(key)
-            k_names = "+".join(_KEY_NAMES.get(k, "?") for k in self._held_keys)
-            mode = "move" if (self._ctrl_held and not self._shift_held) else "shrink" if self._shift_held else "expand"
-            print(f"[keyboard] Arrow active: {k_names} (mode: {mode})")
-            # Do NOT fire immediately — wait one timer tick so diagonal
-            # combos (e.g. ↑+←) have time to register both keys before
-            # the first movement step executes.
-            if not self._key_timer.isActive():
-                self._key_timer.start()
+        if not event.isAutoRepeat():
+            self._desktop.key_press(event.key(), event.modifiers())
 
     def keyReleaseEvent(self, event) -> None:
-        if event.isAutoRepeat():
-            return
-        key = event.key()
-
-        if key == Qt.Key.Key_Control:
-            self._ctrl_held = False
-            return
-        if key == Qt.Key.Key_Shift:
-            self._shift_held = False
-            return
-
-        if key in _ARROW_KEYS:
-            self._held_keys.discard(key)
-            if not self._held_keys:
-                self._key_timer.stop()
-                print(f"[keyboard] Keys released — final selection: {self._sel.width()}×{self._sel.height()} at ({self._sel.x()}, {self._sel.y()})")
+        if not event.isAutoRepeat():
+            self._desktop.key_release(event.key())
 
     def focusOutEvent(self, event) -> None:
-        self._key_timer.stop()
-        self._held_keys.clear()
-        self._ctrl_held = self._shift_held = False
+        self._desktop.reset_keys()
         super().focusOutEvent(event)
 
     def closeEvent(self, event) -> None:
-        self._key_timer.stop()
-        if not self._completed:
-            self._completed = True
-            self.cancelled.emit()
+        self._desktop.cancel()
         event.accept()
 
-    # ── Paint ─────────────────────────────────────────────────────────────
+    def paintEvent(self, event) -> None:
+        selection = self._desktop.selection
+        local = self._frame.overlay_rect(selection) if selection.isValid() else QRectF()
+        visible = local.intersected(QRectF(self.rect()))
+        with QPainter(self) as painter:
+            painter.drawPixmap(self.rect(), self._frame.pixmap, self._frame.pixmap.rect())
+            painter.save()
+            painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(visible.toAlignedRect())))
+            painter.fillRect(self.rect(), _DIM)
+            painter.restore()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setFont(QFont("Segoe UI", 9))
+            if not visible.isEmpty():
+                painter.setPen(QPen(_ACCENT, 2))
+                painter.drawRect(local.adjusted(0, 0, -0.5, -0.5))
+                if not self._desktop.selecting:
+                    painter.setPen(Qt.GlobalColor.white)
+                    painter.setBrush(_ACCENT)
+                    for handle in self._handles(local).values():
+                        painter.drawRect(handle)
+                if self._frame.native_rect.contains(selection.topLeft()):
+                    self._draw_label(painter, f"{selection.width()} × {selection.height()}",
+                                     round(local.left()) + 6, max(4, round(local.top()) - 27))
+            if self._show_hints:
+                hint = "Drag to select  ·  Esc cancel"
+                if selection.isValid() and not self._desktop.selecting:
+                    hint = "Enter confirm  ·  Hold arrows to expand faster  ·  Shift shrink  ·  Ctrl move  ·  Esc cancel"
+                width = painter.fontMetrics().horizontalAdvance(hint)
+                self._draw_label(painter, hint, max(6, (self.width() - width) // 2), self.height() - 48)
 
-    def paintEvent(self, _) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        sel = self._sel.normalized() if self._sel.isValid() else QRect()
-        # Keep the frozen image aligned to the widget origin on every repaint.
-        p.drawPixmap(0, 0, self._pixmap)
-        p.save()
-        p.setClipRegion(QRegion(self.rect()).subtracted(QRegion(sel)))
-        p.fillRect(self.rect(), _DIM_COLOR)
-        p.restore()
-
-        if sel.isValid():
-            # Selection border
-            pen = QPen(_BORDER_COLOR, 2, Qt.PenStyle.SolidLine)
-            p.setPen(pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(sel)
-
-            # Handles (only when fully selected)
-            if self._state == _State.SELECTED:
-                p.setPen(QPen(_HANDLE_BORDER, 1))
-                p.setBrush(QBrush(_HANDLE_FILL))
-                for hr in self._handles(sel).values():
-                    p.drawRect(hr)
-
-            self._draw_label(p, sel)
-
-        self._draw_hints(p)
-        p.end()
-
-    def _draw_label(self, p: QPainter, sel: QRect) -> None:
-        text = f"{sel.width()} × {sel.height()}"
-        font = QFont("Segoe UI", 9, QFont.Weight.Bold)
-        p.setFont(font)
-        fm = p.fontMetrics()
-        tw = fm.horizontalAdvance(text)
-        th = fm.height()
-        lx = sel.left() + 6
-        ly = sel.top() - 6
-        if ly - th < 4:
-            ly = sel.top() + th + 6
-        pill = QRect(lx - 5, ly - th, tw + 10, th + 4)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(_LABEL_BG))
-        p.drawRoundedRect(pill, 3, 3)
-        p.setPen(_TEXT_COLOR)
-        p.drawText(lx, ly, text)
-
-    def _draw_hints(self, p: QPainter) -> None:
-        if self._state in (_State.IDLE, _State.SELECTING):
-            hint = "Drag to select  ·  Esc to cancel"
-        else:
-            hint = (
-                "↩ confirm  ·  Arrows expand  ·  Shift+Arrows shrink  ·  "
-                "diagonal combos = corner  ·  Ctrl = move box  ·  Esc cancel"
-            )
-
-        font = QFont("Segoe UI", 9)
-        p.setFont(font)
-        fm = p.fontMetrics()
-        tw = fm.horizontalAdvance(hint)
-        th = fm.height()
-        sw = self.width()
-        sh = self.height()
-        hx = (sw - tw) // 2
-        hy = sh - 28
-        pill = QRect(hx - 12, hy - th, tw + 24, th + 8)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(_HINT_BG))
-        p.drawRoundedRect(pill, 5, 5)
-        p.setPen(_TEXT_COLOR)
-        p.drawText(hx, hy, hint)
+    def _draw_label(self, painter: QPainter, text: str, x: int, y: int) -> None:
+        metrics = painter.fontMetrics()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 170))
+        painter.drawRoundedRect(QRect(x - 5, y, metrics.horizontalAdvance(text) + 10, metrics.height() + 5), 4, 4)
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawText(x, y + metrics.ascent() + 2, text)

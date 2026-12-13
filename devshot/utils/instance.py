@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+from time import monotonic, sleep
 
 from PySide6.QtCore import QLockFile, QObject, QStandardPaths, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -25,15 +26,8 @@ class AppInstance(QObject):
 
     def start_or_forward(self, command: str) -> bool:
         """Return True for the owner; otherwise deliver a command and return False."""
-        if not self._lock.tryLock(100):
-            socket = QLocalSocket()
-            socket.connectToServer(self._name)
-            if not socket.waitForConnected(3000):
-                raise RuntimeError("Devshot is starting or not responding. Try again shortly.")
-            socket.write((command + "\n").encode())
-            if not socket.waitForBytesWritten(3000):
-                raise RuntimeError("Could not send the command to Devshot.")
-            socket.disconnectFromServer()
+        if not self._lock.tryLock(0):
+            self._forward(command)
             return False
         # Only the lock owner may clear a stale socket left after a crash.
         QLocalServer.removeServer(self._name)
@@ -41,6 +35,23 @@ class AppInstance(QObject):
             self._lock.unlock()
             raise RuntimeError(self._server.errorString())
         return True
+
+    def _forward(self, command: str) -> None:
+        socket = QLocalSocket()
+        deadline = monotonic() + 1.0
+        while True:
+            socket.connectToServer(self._name)
+            if socket.waitForConnected(50):
+                break
+            # A new owner can hold the lock before it starts listening.
+            if monotonic() >= deadline:
+                raise RuntimeError("Devshot is starting or not responding. Try again shortly.")
+            socket.abort()
+            sleep(0.025)
+        data = (command + "\n").encode()
+        if socket.write(data) != len(data) or (socket.bytesToWrite() and not socket.waitForBytesWritten(3000)):
+            raise RuntimeError("Could not send the command to Devshot.")
+        socket.disconnectFromServer()
 
     def _accept(self) -> None:
         while self._server.hasPendingConnections():
