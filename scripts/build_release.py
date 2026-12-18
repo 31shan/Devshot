@@ -86,8 +86,6 @@ def main() -> None:
             shutil.copy2(ROOT / name, bundle / name)
     # Keep original notices, including notices embedded in distribution metadata.
     packages = ["PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6", "Pillow", "mss", "pyinstaller"]
-    if system == "windows":
-        packages.append("keyboard")
     for name in packages:
         try:
             package = distribution(name)

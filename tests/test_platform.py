@@ -23,6 +23,17 @@ class HotkeyTests(unittest.TestCase):
             self.assertFalse(manager.register())
         self.assertFalse(manager._registered)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows hotkey API")
+    def test_windows_registers_and_releases_without_a_keyboard_hook(self):
+        manager = GlobalHotkeyManager()
+        if not manager.register():
+            self.skipTest("Ctrl+Alt+S is owned by another program on this machine")
+        self.assertTrue(manager._registered)
+        manager.unregister()
+        self.assertFalse(manager._registered)
+        self.assertTrue(manager.register())  # Released keys can be registered again.
+        manager.unregister()
+
     def test_repeated_windows_callback_is_debounced(self):
         manager = GlobalHotkeyManager()
         received = []

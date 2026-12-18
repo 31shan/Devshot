@@ -9,11 +9,12 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QPixmap, QScreen, QShortcut
+from PySide6.QtCore import QRect, QSettings, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QPalette, QPixmap, QScreen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from devshot.core.export import display_path, screenshots_folder, set_screenshots_folder
 from devshot.core.screenshot import ScreenshotEngine
 from devshot.ui.overlay import DesktopOverlay
 from devshot.ui.tray import TrayManager, make_app_icon
@@ -30,6 +32,7 @@ from devshot.ui.editor import EditorWindow
 from devshot import __version__
 from devshot.utils.focus import activate_window
 from devshot.utils.instance import AppInstance
+from devshot.utils import linux_shortcut
 from devshot.utils.linux_install import DESKTOP_ID, LinuxInstallation
 from devshot.utils.windows_install import WindowsInstallation
 
@@ -210,12 +213,13 @@ class LauncherWindow(QWidget):
         root.addLayout(btn_row)
         root.addSpacing(14)
 
+        self._add_folder_controls(root)
         if self._installation:
             self._add_install_controls(root)
 
         # — Hint ————————————————————————————————————————————————————————
         if isinstance(self._installation, LinuxInstallation):
-            hint_text = "Reopen Devshot from your app menu or tray. Set Ctrl+Alt+S in your desktop shortcuts."
+            hint_text = "Reopen Devshot from your app menu or tray."
         elif self._installation:
             hint_text = "Find Devshot near the Windows clock."
         else:
@@ -227,7 +231,59 @@ class LauncherWindow(QWidget):
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(hint)
 
+        if self._installation:
+            # Destructive, so keep it away from the main buttons.
+            root.addSpacing(10)
+            uninstall = QPushButton("Uninstall Devshot…")
+            uninstall.setFlat(True)
+            uninstall.setCursor(Qt.CursorShape.PointingHandCursor)
+            uninstall.setStyleSheet(
+                f"QPushButton {{ color:{_MUTED}; border:none; font-family:'{_FONT_UI}'; font-size:9px; }}"
+                f"QPushButton:hover {{ color:{_ACCENT}; text-decoration: underline; }}"
+            )
+            uninstall.clicked.connect(self._uninstall)
+            root.addWidget(uninstall, alignment=Qt.AlignmentFlag.AlignCenter)
+
         self.adjustSize()
+
+    def _add_folder_controls(self, root: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._folder_label = QLabel()
+        self._folder_label.setStyleSheet(f"color:{_SUBTEXT}; font-family:'{_FONT_UI}'; font-size:10px;")
+        row.addWidget(self._folder_label, 1)
+        change = QPushButton("Change…")
+        change.setToolTip("Choose where screenshots are saved")
+        change.setStyleSheet(_btn_style())
+        change.clicked.connect(self._choose_folder)
+        row.addWidget(change)
+        open_folder = QPushButton("Open folder")
+        open_folder.setStyleSheet(_btn_style())
+        open_folder.clicked.connect(self._open_folder)
+        row.addWidget(open_folder)
+        root.addLayout(row)
+        root.addSpacing(12)
+        self._update_folder_label()
+
+    def _update_folder_label(self) -> None:
+        folder = screenshots_folder()
+        self._folder_label.setText(f"Saves to {display_path(folder)}")
+        self._folder_label.setToolTip(str(folder))
+
+    def _choose_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Save screenshots to", str(screenshots_folder()))
+        if chosen:
+            set_screenshots_folder(Path(chosen))
+            self._update_folder_label()
+
+    def _open_folder(self) -> None:
+        folder = screenshots_folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Screenshots folder", str(exc))
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _add_install_controls(self, root: QVBoxLayout) -> None:
         row = QHBoxLayout()
@@ -242,23 +298,71 @@ class LauncherWindow(QWidget):
         self._startup.clicked.connect(self._change_startup)
         row.addWidget(self._startup)
         row.addStretch()
-
-        uninstall = QPushButton("Uninstall Devshot")
-        uninstall.setStyleSheet(_btn_style())
-        uninstall.clicked.connect(self._uninstall)
-        row.addWidget(uninstall)
+        self._shortcut_btn: QPushButton | None = None
+        if linux:
+            self._shortcut_btn = QPushButton()
+            self._shortcut_btn.setStyleSheet(_btn_style())
+            self._shortcut_btn.clicked.connect(self._setup_shortcut)
+            row.addWidget(self._shortcut_btn)
+            self._update_shortcut_button()
         root.addLayout(row)
         root.addSpacing(12)
-        if linux:
-            copy_command = QPushButton("Copy capture shortcut command")
-            copy_command.setStyleSheet(_btn_style())
-            copy_command.clicked.connect(self._copy_capture_command)
-            root.addWidget(copy_command, alignment=Qt.AlignmentFlag.AlignLeft)
-            root.addSpacing(10)
 
-    def _copy_capture_command(self) -> None:
-        QApplication.clipboard().setText(self._installation.capture_command)
-        self._status.setText("Command copied — paste it into your desktop’s shortcut settings.")
+    def _update_shortcut_button(self) -> None:
+        if self._shortcut_btn is None:
+            return
+        if not linux_shortcut.available():
+            self._shortcut_btn.setText("Copy capture shortcut command")
+            self._shortcut_btn.setToolTip("Bind this command to a key in your desktop's keyboard settings.")
+        elif linux_shortcut.is_bound(self._installation.capture_command):
+            self._shortcut_btn.setText(f"✓ {linux_shortcut.LABEL} is set up")
+            self._shortcut_btn.setToolTip("Change it in Settings → Keyboard → Custom Shortcuts.")
+        else:
+            self._shortcut_btn.setText(f"Set up {linux_shortcut.LABEL}")
+            self._shortcut_btn.setToolTip("Add a GNOME keyboard shortcut that takes a screenshot.")
+
+    def _setup_shortcut(self) -> None:
+        command = self._installation.capture_command
+        if not linux_shortcut.available():
+            QApplication.clipboard().setText(command)
+            self._status.setText("Command copied — paste it into your desktop’s shortcut settings.")
+            return
+        if linux_shortcut.is_bound(command):
+            self._status.setText(f"{linux_shortcut.LABEL} already takes a screenshot.")
+            return
+        self.offer_shortcut(ask=False)
+
+    def offer_shortcut(self, ask: bool = True) -> None:
+        """Bind Ctrl+Alt+S in GNOME. With ask=True this is the one-time first-run offer."""
+        if not isinstance(self._installation, LinuxInstallation) or not linux_shortcut.available():
+            return
+        command = self._installation.capture_command
+        settings = QSettings("Devshot", "Devshot")
+        if ask:
+            if settings.value("shortcut_offered", False, bool) or linux_shortcut.is_bound(command):
+                return
+            settings.setValue("shortcut_offered", True)
+            choice = QMessageBox.question(
+                self, "Keyboard shortcut",
+                f"Take screenshots with {linux_shortcut.LABEL}?\n\n"
+                "Devshot will add this shortcut to Settings → Keyboard → Custom Shortcuts, "
+                "where you can change or remove it.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if choice != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            taken_by = linux_shortcut.conflict()
+            if taken_by:
+                raise OSError(f"{linux_shortcut.LABEL} is already used by {taken_by}. "
+                              "Free it in Settings → Keyboard, then click “Set up” again.")
+            linux_shortcut.bind(command)
+        except OSError as exc:
+            QMessageBox.warning(self, "Keyboard shortcut", str(exc))
+            return
+        self._update_shortcut_button()
+        self._status.setText(f"Ready — press {linux_shortcut.LABEL} anywhere to take a screenshot")
 
     def _change_startup(self, enabled: bool) -> None:
         try:
@@ -279,6 +383,8 @@ class LauncherWindow(QWidget):
         if choice != QMessageBox.StandardButton.Yes:
             return
         try:
+            if isinstance(self._installation, LinuxInstallation):
+                linux_shortcut.unbind(self._installation.capture_command)
             self._installation.uninstall()
         except OSError as exc:
             QMessageBox.warning(self, "Could not start uninstall", str(exc))
@@ -331,7 +437,10 @@ class LauncherWindow(QWidget):
             self._hotkey.activated.connect(self._trigger)
             self._status.setText("Ready — Ctrl+Alt+S active system-wide")
         elif isinstance(self._installation, LinuxInstallation):
-            self._status.setText("Ready — take a screenshot or use your desktop capture shortcut")
+            if linux_shortcut.is_bound(self._installation.capture_command):
+                self._status.setText(f"Ready — press {linux_shortcut.LABEL} anywhere to take a screenshot")
+            else:
+                self._status.setText("Ready — take a screenshot or use your desktop capture shortcut")
         elif self._installation:
             self._status.setText("Ready — use Take Screenshot or the Devshot tray icon")
         else:
@@ -460,6 +569,19 @@ class LauncherWindow(QWidget):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+def _quit_running_instance(app: QApplication, timeout: float = 5.0) -> None:
+    """Ask a running Devshot to quit and wait briefly for it to exit."""
+    probe = AppInstance(app)
+    try:
+        if probe.start_or_forward("quit"):
+            probe.close()  # Nothing else is running.
+            return
+    except RuntimeError:
+        return
+    # A busy instance (mid-capture) keeps running; it updates on its next start.
+    probe.wait_until_free(timeout)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Devshot screenshot and annotation utility")
     parser.add_argument("--version", action="version", version=__version__)
@@ -492,6 +614,8 @@ def main() -> None:
             parser.error("Install the packaged Linux build as your regular desktop user.")
         try:
             installer = LinuxInstallation.for_user()
+            if installer.folder.exists():
+                _quit_running_instance(app)  # An upgrade must not leave the old version running.
             installer.install(Path(sys.executable).resolve().parent)
             installer.open_app()
         except OSError as exc:
@@ -528,6 +652,7 @@ def main() -> None:
     start_hidden = args.background and win.can_run_in_background()
     if not start_hidden and not args.capture:
         win.show()
+        QTimer.singleShot(300, win.offer_shortcut)
     if args.capture:
         QTimer.singleShot(0, win._trigger)
 

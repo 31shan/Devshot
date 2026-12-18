@@ -11,8 +11,12 @@ Linux x86-64 uses a self-extracting setup run as the current user. It adds an
 application-menu entry and optional Desktop shortcut. Starting at sign-in is
 off by default and the desktop owns the global capture shortcut.
 
-Windows retains Ctrl+Alt+S. Linux uses a desktop custom shortcut invoking
-`Devshot --capture`, avoiding privileged keyboard hooks. Windows and X11
+Windows registers Ctrl+Alt+S with RegisterHotKey (no keyboard hook; if another
+app owns the keys, Devshot says so). Linux uses a desktop custom shortcut invoking
+`Devshot --capture`, which Devshot creates on GNOME after asking. A newer installer
+replaces the installed version on both platforms (MSI major upgrade; Linux in-place swap).
+Bump `devshot/__init__.py` and `pyproject.toml` before tagging; CI rejects a tag that
+does not match `devshot.__version__`. Windows and X11
 start selection under the pointer and support regions spanning displays. Wayland uses the screenshot portal and the
 desktop's selection UI. Portal availability and options vary by desktop.
 

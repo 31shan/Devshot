@@ -2,6 +2,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
+from devshot.utils import linux_shortcut
 from devshot.utils.linux_install import LinuxInstallation
 
 
@@ -40,8 +43,8 @@ class LinuxInstallationTests(unittest.TestCase):
         self.assertFalse(manager.starts_at_login())
         manager.set_start_at_login(True)
 
-        screenshot = self.home / "devshots/session.png"
-        screenshot.parent.mkdir()
+        screenshot = self.home / "Pictures/Devshot/session.png"
+        screenshot.parent.mkdir(parents=True)
         screenshot.write_bytes(b"saved image")
         manager.uninstall()
         self.assertFalse(manager.folder.exists())
@@ -49,6 +52,28 @@ class LinuxInstallationTests(unittest.TestCase):
         self.assertFalse(desktop.exists())
         self.assertFalse((manager.autostart / "devshot.desktop").exists())
         self.assertEqual(screenshot.read_bytes(), b"saved image")
+
+    def test_new_version_replaces_old_files_in_place(self):
+        self.manager.install(self.bundle)
+        self.manager.set_start_at_login(True)
+        (self.manager.folder / "stale-library.so").write_bytes(b"old")
+        (self.bundle / "Devshot").write_bytes(b"new application")
+        with patch("devshot.utils.linux_install.__version__", "9.9.9"):
+            self.manager.install(self.bundle)
+        self.assertEqual(self.manager.executable.read_bytes(), b"new application")
+        self.assertFalse((self.manager.folder / "stale-library.so").exists())
+        self.assertEqual((self.manager.folder / ".devshot-install").read_text(encoding="utf-8").splitlines()[1], "9.9.9")
+        self.assertTrue(self.manager.starts_at_login())
+        leftovers = [p.name for p in self.manager.folder.parent.iterdir() if p.name.startswith(".devshot-install-")]
+        self.assertEqual(leftovers, [])
+
+    def test_incomplete_bundle_leaves_existing_install_untouched(self):
+        self.manager.install(self.bundle)
+        broken = self.home / "broken"
+        broken.mkdir()
+        with self.assertRaisesRegex(OSError, "incomplete"):
+            self.manager.install(broken)
+        self.assertEqual(self.manager.executable.read_bytes(), b"application")
 
     def test_foreign_shortcut_is_preserved_and_install_rolls_back(self):
         self.manager.applications.mkdir(parents=True)
@@ -68,3 +93,72 @@ class LinuxInstallationTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.manager.uninstall()
         self.assertEqual(foreign.read_bytes(), b"user data")
+
+
+class FakeGSettings:
+    """In-memory stand-in for the gsettings command."""
+
+    def __init__(self, custom=None, builtin=""):
+        self.values = {("org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings"): custom or "@as []"}
+        self.builtin = builtin
+
+    def __call__(self, *args):
+        command, *rest = args
+        if command == "get":
+            schema, key = rest
+            return self.values.get((schema, key), "''")
+        if command == "set":
+            schema, key, value = rest
+            self.values[(schema, key)] = value
+            return ""
+        if command == "reset":
+            self.values.pop(tuple(rest), None)
+            return ""
+        if command == "list-recursively":
+            return self.builtin if rest[0] == "org.gnome.desktop.wm.keybindings" else ""
+        raise AssertionError(args)
+
+
+class GnomeShortcutTests(unittest.TestCase):
+    COMMAND = "/home/u/.local/share/devshot/Devshot --capture"
+    USER_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
+
+    def test_bind_keeps_user_shortcuts_and_unbind_removes_only_devshot(self):
+        fake = FakeGSettings(custom=f"['{self.USER_PATH}']")
+        with patch.object(linux_shortcut, "_gsettings", fake):
+            self.assertFalse(linux_shortcut.is_bound(self.COMMAND))
+            self.assertIsNone(linux_shortcut.conflict())
+            linux_shortcut.bind(self.COMMAND)
+            self.assertTrue(linux_shortcut.is_bound(self.COMMAND))
+            paths = linux_shortcut._custom_paths()
+            self.assertEqual(paths[0], self.USER_PATH)
+            self.assertEqual(len(paths), 2)
+            linux_shortcut.bind(self.COMMAND)  # Idempotent.
+            self.assertEqual(len(linux_shortcut._custom_paths()), 2)
+            linux_shortcut.unbind(self.COMMAND)
+            self.assertEqual(linux_shortcut._custom_paths(), [self.USER_PATH])
+            self.assertFalse(linux_shortcut.is_bound(self.COMMAND))
+
+    def test_conflicts_are_reported(self):
+        fake = FakeGSettings(custom=f"['{self.USER_PATH}']")
+        fake.values[(f"{linux_shortcut._ENTRY_SCHEMA}:{self.USER_PATH}", "binding")] = "'<Primary><Alt>S'"
+        fake.values[(f"{linux_shortcut._ENTRY_SCHEMA}:{self.USER_PATH}", "name")] = "'Notes'"
+        with patch.object(linux_shortcut, "_gsettings", fake):
+            self.assertIn("Notes", linux_shortcut.conflict())
+        builtin = "org.gnome.desktop.wm.keybindings toggle-shaded ['<Control><Alt>s']"
+        with patch.object(linux_shortcut, "_gsettings", FakeGSettings(builtin=builtin)):
+            self.assertIn("toggle-shaded", linux_shortcut.conflict())
+
+    def test_unbind_leaves_a_shortcut_pointing_elsewhere(self):
+        fake = FakeGSettings()
+        with patch.object(linux_shortcut, "_gsettings", fake):
+            linux_shortcut.bind("/opt/other/Devshot --capture")
+            linux_shortcut.unbind(self.COMMAND)
+            self.assertTrue(linux_shortcut.is_bound("/opt/other/Devshot --capture"))
+
+    def test_quoting_round_trips(self):
+        tricky = "/home/o'neil/My Apps/Devshot --capture"
+        fake = FakeGSettings()
+        with patch.object(linux_shortcut, "_gsettings", fake):
+            linux_shortcut.bind(tricky)
+            self.assertTrue(linux_shortcut.is_bound(tricky))

@@ -11,7 +11,6 @@ source under `source/`.
 | Qt Core, GUI, Widgets, Network, D-Bus | bundled by PySide6 | LGPLv3/GPL/commercial alternatives and component notices; https://www.qt.io/licensing/ |
 | Pillow | 12.2.0 | HPND and bundled-library notices; https://github.com/python-pillow/Pillow |
 | MSS | 10.2.0 | MIT; https://github.com/BoboTiG/python-mss |
-| keyboard (Windows) | 0.13.5 | MIT; https://github.com/boppreh/keyboard |
 | Python | build interpreter version | PSF license and bundled notices; https://www.python.org/downloads/source/ |
 | PyInstaller bootloader | 6.22.3 | GPL with distribution exception; https://pyinstaller.org/en/stable/license.html |
 

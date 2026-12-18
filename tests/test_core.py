@@ -7,6 +7,7 @@ from tests.support import image
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPixmap
 
+from devshot.core import export
 from devshot.core.export import save_png
 from devshot.core.history import AnnotationHistory
 from devshot.core.blur import _pillow_blur
@@ -125,6 +126,35 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(history.undo()[0]._start.x(), 3)
         self.assertEqual(history.undo()[0]._start.x(), 2)
         self.assertIsNone(history.undo())
+
+
+class SaveFolderTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        from PySide6.QtCore import QSettings
+        settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        patcher = patch("devshot.core.export._settings", return_value=settings)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_defaults_to_devshot_folder_under_pictures(self):
+        with patch("devshot.core.export.QStandardPaths.writableLocation", return_value=str(self.root / "Pictures")):
+            self.assertEqual(export.screenshots_folder(), self.root / "Pictures" / "Devshot")
+            saved = save_png(image())
+        self.assertEqual(saved.parent, self.root / "Pictures" / "Devshot")
+
+    def test_chosen_folder_is_used_and_can_be_reset(self):
+        chosen = self.root / "elsewhere"
+        export.set_screenshots_folder(chosen)
+        self.assertEqual(export.screenshots_folder(), chosen)
+        export.set_screenshots_folder(None)
+        self.assertEqual(export.screenshots_folder(), export.default_folder())
+
+    def test_home_paths_are_shortened(self):
+        self.assertEqual(export.display_path(Path.home() / "Pictures" / "a.png"),
+                         str(Path("~") / "Pictures" / "a.png"))
 
 
 class ExportTests(unittest.TestCase):

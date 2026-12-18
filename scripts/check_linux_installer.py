@@ -31,6 +31,24 @@ def _wait_for_app(name: str, running: bool) -> None:
     raise RuntimeError(f"Devshot did not {'start' if running else 'quit'}.")
 
 
+def _check_umask(executable: Path) -> None:
+    """The app started by setup must not inherit setup's private umask."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for status in Path("/proc").glob("[0-9]*/status"):
+            try:
+                if Path(status.parent / "exe").resolve() != executable.resolve():
+                    continue
+                umask = next(line.split()[1] for line in status.read_text().splitlines()
+                             if line.startswith("Umask:"))
+            except (OSError, StopIteration):
+                continue
+            assert umask != "0077", "Devshot inherited setup's umask 077"
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Could not find the running Devshot process.")
+
+
 def main() -> None:
     from PySide6.QtCore import QCoreApplication
 
@@ -62,6 +80,14 @@ def main() -> None:
                            check=True, timeout=20)
             manager.set_start_at_login(True)
             assert manager.starts_at_login()
+            _check_umask(manager.executable)
+            # Running setup again (an update) replaces the install while the app runs.
+            before = manager.folder.stat().st_ino
+            subprocess.run(["sh", str(setup)], check=True, timeout=60)
+            _wait_for_app(name, running=True)
+            assert manager.folder.stat().st_ino != before, "setup did not replace the installation"
+            assert manager.starts_at_login()
+            _check_umask(manager.executable)
         finally:
             if manager.executable.is_file():
                 subprocess.run([str(manager.executable), "--quit"], check=True, timeout=15)

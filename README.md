@@ -17,21 +17,28 @@ Both installers bundle the runtime and install for your user account.
    if you want Devshot to open at sign-in.
 3. Press **Ctrl+Alt+S** to capture. Use the Start menu, Desktop, or tray icon to reopen Devshot.
 
+To update, run the newer installer; it replaces the old version.
+
 ### Linux
 
-1. Download `Devshot-linux-x86_64-Setup.run`. Open a terminal in the download
-   folder and run this command as your regular user.
+1. Download `Devshot-linux-x86_64-Setup.run`, then run it as your regular user
+   (no `sudo`). Either open a terminal in the download folder and run:
 
    ```sh
    sh ./Devshot-linux-x86_64-Setup.run
    ```
 
-2. Open **Devshot** from your applications menu. Click **Copy capture shortcut command**.
-3. In your desktop's keyboard settings, add a custom shortcut, paste the
-   command, and assign **Ctrl+Alt+S**. Press it to capture.
+   or, in Files: right-click the file → **Properties** → turn on
+   **Executable as Program**, then right-click → **Run as a Program**.
+2. Devshot opens. On GNOME (including Ubuntu) it offers to set up **Ctrl+Alt+S**;
+   click **Yes**. On other desktops, click **Copy capture shortcut command** and
+   paste it into a custom shortcut in your keyboard settings.
+3. Press **Ctrl+Alt+S** to capture.
 
-To remove Devshot on either platform, open it and choose **Uninstall Devshot**.
-Your PNG exports stay on disk.
+To update, run the newer installer; it replaces the old version in place.
+
+To remove Devshot on either platform, open it and choose **Uninstall Devshot…**.
+Your screenshots stay on disk.
 
 ## Version 1
 
@@ -66,14 +73,16 @@ python3 -m venv venv
 ```
 
 Dependencies are pinned in `pyproject.toml` and `requirements.txt`: PySide6 Essentials,
-Pillow, MSS, and `keyboard` on Windows only. Installing from source requires
+Pillow, and MSS. Installing from source requires
 internet access. Capture and editing run locally.
 
 ## Linux setup
 
-In your desktop's custom keyboard-shortcut settings, bind **Ctrl+Alt+S** to the
-absolute executable path with `--capture`. The installed app's **Copy capture
-shortcut command** button copies the correct command for you. Examples:
+On GNOME, the installed app's **Set up Ctrl+Alt+S** button adds the shortcut
+for you (it appears under Settings → Keyboard → Custom Shortcuts as
+"Devshot capture"; uninstalling removes it). Elsewhere, bind **Ctrl+Alt+S** in
+your desktop's custom keyboard-shortcut settings to the absolute executable path
+with `--capture`. Examples:
 
 ```sh
 /home/YOU/.local/share/devshot/Devshot --capture
@@ -87,7 +96,8 @@ This starts Devshot if needed or asks the existing instance to capture. It does
 not require root or access to raw keyboard devices.
 
 - **X11:** Devshot starts the selection on the monitor under the pointer. Drag
-  or hold an arrow key to extend it across displays.
+  or hold an arrow key to extend it across displays. The dimmed overlay is drawn
+  outside the window manager, so it appears and disappears instantly.
 - **Wayland:** Devshot requests the desktop screenshot portal. Your desktop owns
   permissions and region/window selection; its options vary by portal backend.
   Install `xdg-desktop-portal` and your desktop's matching backend if unavailable.
@@ -114,14 +124,18 @@ sudo apt install libxkbcommon-x11-0 libfontconfig1 libxrender1 libxcb-icccm4 \
 | R / C / A / L / F / T / B / H | Rectangle / ellipse / arrow / line / pen / text / blur / highlight |
 | Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo (up to 100 completed changes) |
 | Delete / Backspace | Delete selection |
-| Esc | Cancel typing or a drag, deselect, or close with a prompt for unexported annotations |
+| Esc / right-click (while selecting) | Cancel the capture |
+| Esc (in the editor) | Cancel typing or a drag, deselect, or close with a prompt for unexported annotations |
 | Ctrl+C | Copy image and keep editing |
 | Ctrl+S | Save and close |
 | Shift+Enter | Copy and close |
 | Enter | Copy, save, and close |
 | Ctrl+Shift+C | Save current image if needed and copy a local Markdown link |
 
-PNG files go to `~/devshots/YYYY-MM-DD_HH-MM-SS_microseconds.png`. A local
+PNG files go to `Pictures/Devshot/YYYY-MM-DD_HH-MM-SS_microseconds.png` in your
+home folder (`~/Pictures/Devshot` on Linux, `%USERPROFILE%\Pictures\Devshot` on
+Windows). Use **Change…** in the launcher to pick another folder and **Open folder**
+to browse them. Screenshots saved by earlier versions stay in `~/devshots`. A local
 Markdown link does not upload the image or make it accessible to other people.
 
 ## Development and builds
