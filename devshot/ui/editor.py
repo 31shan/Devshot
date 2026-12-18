@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 
 from devshot.ui.canvas import AnnotationCanvas
 from devshot.ui.toolbar import AnnotationToolbar
-from devshot.core.export import save_png
+from devshot.core.export import display_path, save_png
 from devshot.utils.focus import activate_window
 
 
@@ -296,7 +296,7 @@ class EditorWindow(QWidget):
         path = self._try_save(px)
         if path is None:
             return
-        self._show_toast(f"✔ Copied & saved → {path.name}")
+        self._show_toast(f"✔ Copied & saved → {display_path(path)}")
         self._close_after_action()
 
     def _action_copy_close(self) -> None:
@@ -314,7 +314,7 @@ class EditorWindow(QWidget):
         path = self._try_save(px)
         if path is None:
             return
-        self._show_toast(f"✔ Saved → {path.name}")
+        self._show_toast(f"✔ Saved → {display_path(path)}")
         self._close_after_action()
 
     def _action_copy(self) -> None:

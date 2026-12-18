@@ -1,9 +1,11 @@
-"""Global hotkey registration — Stage 3.
+"""System-wide Ctrl+Alt+S on Windows through the Win32 RegisterHotKey API.
 
-The `keyboard` library runs its key-listener in a daemon thread.
-We bridge it to Qt's event loop through a Signal: PySide6 automatically
-queues cross-thread signal emissions, so Qt widgets are never touched from
-the wrong thread.
+RegisterHotKey asks Windows to post WM_HOTKEY for one key combination only, so
+Devshot never sees any other keystroke (unlike a low-level keyboard hook). If
+another application already owns Ctrl+Alt+S, registration fails cleanly and
+that application keeps working.
+
+Linux uses a desktop shortcut that runs `Devshot --capture` instead.
 
 Usage:
     mgr = GlobalHotkeyManager()
@@ -15,7 +17,33 @@ Usage:
 
 import sys
 import time
-from PySide6.QtCore import QObject, Signal
+
+from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, QObject, Signal
+
+_WM_HOTKEY = 0x0312
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_NOREPEAT = 0x4000  # Holding the keys does not fire repeatedly.
+_VK_S = 0x53
+_HOTKEY_ID = 0xD5  # Any id in 0x0000–0xBFFF, unique within this process.
+
+
+class _HotkeyFilter(QAbstractNativeEventFilter):
+    """Receives WM_HOTKEY from the Qt event loop on the GUI thread."""
+
+    def __init__(self, callback) -> None:
+        super().__init__()
+        self._callback = callback
+
+    def nativeEventFilter(self, event_type, message):  # type: ignore[override]
+        if bytes(event_type) in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            from ctypes import wintypes
+
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == _WM_HOTKEY and msg.wParam == _HOTKEY_ID:
+                self._callback()
+                return True, 0
+        return False, 0
 
 
 class GlobalHotkeyManager(QObject):
@@ -23,54 +51,56 @@ class GlobalHotkeyManager(QObject):
 
     activated = Signal()
 
-    _HOTKEY = "ctrl+alt+s"
-
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._registered = False
         self._last_activation = 0.0
+        self._filter: _HotkeyFilter | None = None
 
     # ── Public API ───────────────────────────────────────────────────────
 
     def register(self) -> bool:
         """Attempt to register the global hotkey.
 
-        Returns True on success, False if the OS/permissions denied it.
-        Linux returns False without starting a listener; use a desktop shortcut.
+        Returns True on success, False if another app owns the keys or the
+        platform has no global hotkey API. Linux returns False; use a desktop shortcut.
         """
         if self._registered:
             return True
         if sys.platform != "win32":
             return False
-        try:
-            import keyboard
+        import ctypes
+        from ctypes import wintypes
 
-            keyboard.add_hotkey(self._HOTKEY, self._on_hotkey, suppress=True)
-            self._registered = True
-            print("[hotkey] Ctrl+Alt+S registered system-wide.")
-            return True
-        except Exception as exc:
-            print(f"[hotkey] Warning — could not register global hotkey: {exc}")
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.RegisterHotKey.restype = wintypes.BOOL
+        # A NULL window posts WM_HOTKEY to this (the GUI) thread's message queue.
+        if not user32.RegisterHotKey(None, _HOTKEY_ID, _MOD_CONTROL | _MOD_ALT | _MOD_NOREPEAT, _VK_S):
+            print(f"[hotkey] Ctrl+Alt+S is unavailable (Windows error {ctypes.get_last_error()}).")
             return False
+        self._filter = _HotkeyFilter(self._on_hotkey)
+        QCoreApplication.instance().installNativeEventFilter(self._filter)
+        self._registered = True
+        return True
 
     def unregister(self) -> None:
-        """Remove the global hotkey listener (safe to call multiple times)."""
+        """Release the global hotkey (safe to call multiple times)."""
         if not self._registered:
             return
-        try:
-            import keyboard
+        import ctypes
 
-            keyboard.remove_hotkey(self._HOTKEY)
-            print("[hotkey] Ctrl+Alt+S unregistered.")
-        except Exception:
-            pass
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.UnregisterHotKey(None, _HOTKEY_ID)
+        app = QCoreApplication.instance()
+        if app is not None and self._filter is not None:
+            app.removeNativeEventFilter(self._filter)
+        self._filter = None
         self._registered = False
 
     # ── Internal ─────────────────────────────────────────────────────────
 
     def _on_hotkey(self) -> None:
-        # Runs in the keyboard library's background thread.
-        # Qt's signal machinery auto-queues this to the main thread.
         now = time.monotonic()
         if now - self._last_activation < 0.3:
             return

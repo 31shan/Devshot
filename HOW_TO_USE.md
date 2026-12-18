@@ -12,8 +12,10 @@ Windows may place the tray icon under the arrow near the clock.
 On Linux, run `sh ./Devshot-linux-x86_64-Setup.run` from the download
 folder. Devshot opens after setup. **Start at login** is off by default.
 **Run in background** hides the window. Reopen it from the applications menu,
-Desktop shortcut (if supported), or tray. Use **Copy capture shortcut command**
-to set up **Ctrl+Alt+S** in your desktop settings.
+Desktop shortcut (if supported), or tray. On GNOME, Devshot offers to set up
+**Ctrl+Alt+S** on first launch (or click **Set up Ctrl+Alt+S** later). On other
+desktops, use **Copy capture shortcut command** and add it in your keyboard settings.
+Running a newer installer replaces the installed version.
 
 The portable executable and `python -m devshot` also work without setup.
 On Windows press **Ctrl+Alt+S**, click **Take Screenshot**, or single-click the
@@ -24,9 +26,9 @@ Only one instance runs per user. Launching again shows its launcher; `--capture`
 starts a capture. Repeated capture requests during selection/editing reuse the
 active session instead of opening overlapping captures.
 
-To remove the installed app, open Devshot and choose **Uninstall Devshot**.
-The installer removes the program, shortcuts, and the optional startup entry.
-Your PNG exports under `~/devshots/` stay on disk.
+To remove the installed app, open Devshot and choose **Uninstall Devshot…**.
+The installer removes the program, shortcuts, the optional startup entry, and the
+GNOME **Ctrl+Alt+S** shortcut it created. Your screenshots stay on disk.
 
 ## Select a region
 
@@ -45,7 +47,7 @@ handles to resize. The desktop image stays frozen while you choose.
 | Ctrl+arrow | Move the whole selection |
 | Ctrl+Shift+arrow | Shrink at twice the normal step size |
 | Enter | Confirm and open the annotation editor |
-| Esc | Cancel capture |
+| Esc or right-click | Cancel capture |
 
 On Wayland, your desktop's screenshot dialog handles permission and selection.
 Choose a region/window/screen there if offered. The returned image opens directly
@@ -86,7 +88,9 @@ Closing prompts for confirmation if you have unexported annotations.
 | Ctrl+C / Copy | Copy image and keep editing |
 | Ctrl+Shift+C | Save current image if necessary; copy a local Markdown link |
 
-Files go to your home directory's `devshots/` folder with timestamped names.
+Files go to `Pictures/Devshot` in your home folder, with timestamped names. The
+launcher shows the folder; **Change…** picks another one and **Open folder** opens it.
+Screenshots from versions before 1.0.1 stay in `~/devshots`.
 Exports retain captured physical resolution. A save failure leaves the editor
 open and displays an error, so you can still copy your work.
 

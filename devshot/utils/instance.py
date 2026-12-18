@@ -75,6 +75,17 @@ class AppInstance(QObject):
                 self.command_received.emit(command)
             socket.disconnectFromServer()
 
+    def wait_until_free(self, timeout: float) -> bool:
+        """Wait for another instance to release the lock, without taking it."""
+        deadline = monotonic() + timeout
+        while True:
+            if self._lock.tryLock(0):
+                self._lock.unlock()
+                return True
+            if monotonic() >= deadline:
+                return False
+            sleep(0.1)
+
     def close(self) -> None:
         self._server.close()
         self._lock.unlock()

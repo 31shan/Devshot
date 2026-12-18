@@ -211,7 +211,14 @@ def _write_tables(db: _MsiDatabase, catalog, product_code: str) -> None:
         ("ProductName", "Devshot"), ("ProductVersion", __version__),
         ("Manufacturer", "Devshot"), ("UpgradeCode", _guid(_UPGRADE_ID)),
         ("LIMITUI", "1"), ("ARPNOMODIFY", "1"), ("ARPPRODUCTICON", "Devshot.exe"),
+        ("SecureCustomProperties", "DEVSHOT_UPGRADE_FOUND"),
     ])
+    # Major upgrade: a newer MSI finds any older Devshot (same UpgradeCode) and
+    # removes it first, so versions never pile up side by side in Apps.
+    # Attributes 1 = migrate feature states; VersionMax is exclusive.
+    db.table("Upgrade", "UpgradeCode VersionMin VersionMax Language Attributes Remove ActionProperty",
+             "s38 S20 S20 S255 i4 S255 s72", "UpgradeCode VersionMin VersionMax Language Attributes",
+             [(_guid(_UPGRADE_ID), "", __version__, "", 1, "", "DEVSHOT_UPGRADE_FOUND")])
     db.table("Directory", "Directory Directory_Parent DefaultDir", "s72 S72 l255", "Directory", directories)
     db.table("Component", "Component ComponentId Directory_ Attributes Condition KeyPath",
              "s72 S38 s72 i2 S255 S72", "Component", components)
@@ -242,10 +249,17 @@ def _write_tables(db: _MsiDatabase, catalog, product_code: str) -> None:
     db.table("CustomAction", "Action Type Source Target", "s72 i2 S72 S255", "Action", [
         # Type 18 calls the installed EXE. Async/continue avoids waiting on the tray app.
         ("LaunchDevshot", 210, "DevshotExe", ""),
+        # Type 34 runs the old installed EXE; +64 ignores failures. Quitting the
+        # running tray app first keeps its files from being locked during the upgrade.
+        ("QuitOldDevshot", 98, "INSTALLDIR", '"[INSTALLDIR]Devshot.exe" --quit'),
     ])
     db.table("InstallExecuteSequence", "Action Condition Sequence", "s72 S255 I2", "Action", [
+        ("FindRelatedProducts", "", 25),
         ("ValidateProductID", "", 700), ("CostInitialize", "", 800), ("FileCost", "", 900),
-        ("CostFinalize", "", 1000), ("InstallValidate", "", 1400), ("InstallInitialize", "", 1500),
+        ("CostFinalize", "", 1000), ("MigrateFeatureStates", "", 1200),
+        ("QuitOldDevshot", "DEVSHOT_UPGRADE_FOUND AND NOT Installed", 1300),
+        ("InstallValidate", "", 1400), ("InstallInitialize", "", 1500),
+        ("RemoveExistingProducts", "", 1501),
         ("ProcessComponents", "", 1600), ("UnpublishFeatures", "", 1800),
         ("RemoveRegistryValues", "", 2600), ("RemoveShortcuts", "", 3200), ("RemoveFiles", "", 3500),
         ("InstallFiles", "", 4000), ("CreateShortcuts", "", 4500), ("WriteRegistryValues", "", 5000),

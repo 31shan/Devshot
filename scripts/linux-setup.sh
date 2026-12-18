@@ -11,12 +11,15 @@ fi
 
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 case "$data" in /*) ;; *) data="$HOME/.local/share" ;; esac
-umask 077
+user_umask=$(umask)
+umask 077  # Only for the private staging copy.
 mkdir -p -- "$data"
 staging=$(mktemp -d "$data/.devshot-setup.XXXXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 tail -n +@PAYLOAD_LINE@ -- "$0" | tar -xzf - -C "$staging"
+# Devshot is launched from here; it must not inherit 077, or its screenshots become private.
+umask "$user_umask"
 "$staging/Devshot/Devshot" --install
 exit 0

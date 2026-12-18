@@ -7,7 +7,7 @@ Devshot is a keyboard-first screenshot and annotation desktop app built with Pyt
 - `devshot/__main__.py` enables module execution; `main.py` coordinates the launcher and capture workflow.
 - `devshot/core/` contains screenshot capture and annotation objects.
 - `devshot/ui/` contains the selection overlay, canvas, editor, toolbar, and system tray.
-- `devshot/utils/hotkey.py` bridges global keyboard events to Qt; `devshot/tools/` is currently a placeholder.
+- `devshot/utils/hotkey.py` registers the Windows Ctrl+Alt+S hotkey (RegisterHotKey); `devshot/utils/linux_shortcut.py` binds it in GNOME; `devshot/tools/` is currently a placeholder.
 - `README.md` covers setup; `HOW_TO_USE.md` describes user workflows. Dependencies live in `requirements.txt`.
 
 There are no dedicated tests or asset directories. Styling is embedded in the Python UI modules.

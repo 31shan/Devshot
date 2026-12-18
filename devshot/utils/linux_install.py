@@ -120,27 +120,32 @@ class LinuxInstallation:
             path.unlink(missing_ok=True)
 
     def install(self, bundle: Path) -> None:
+        """Install the bundle, replacing an older or same-version Devshot in place."""
         launch_entry = self._entry()
         menu = self.applications / _ENTRY_NAME
-        created = False
-        if self.folder.exists() or self.folder.is_symlink():
-            if not self._owns_folder():
-                raise OSError(f"Devshot cannot install over an existing folder: {self.folder}")
-            lines = (self.folder / _MARKER).read_text(encoding="utf-8").splitlines()
-            if lines[1:] != [__version__]:
-                raise OSError("Uninstall the other Devshot version before installing this one.")
-            if not self.executable.is_file():
-                raise OSError("The existing installation is incomplete. Remove it before reinstalling.")
-        else:
-            if not (bundle / "Devshot").is_file() or not (bundle / "_internal").is_dir():
-                raise OSError("The downloaded Devshot bundle is incomplete.")
-            self.folder.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".devshot-install-", dir=self.folder.parent) as temporary:
-                staging = Path(temporary) / "payload"
-                shutil.copytree(bundle, staging, symlinks=True)
-                (staging / _MARKER).write_text(f"{_INSTALL_ID}\n{__version__}\n", encoding="utf-8")
+        existing = self.folder.exists() or self.folder.is_symlink()
+        if existing and not self._owns_folder():
+            raise OSError(f"Devshot cannot install over an existing folder: {self.folder}")
+        if not (bundle / "Devshot").is_file() or not (bundle / "_internal").is_dir():
+            raise OSError("The downloaded Devshot bundle is incomplete.")
+        self.folder.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".devshot-install-", dir=self.folder.parent) as temporary:
+            staging = Path(temporary) / "payload"
+            shutil.copytree(bundle, staging, symlinks=True)
+            (staging / _MARKER).write_text(f"{_INSTALL_ID}\n{__version__}\n", encoding="utf-8")
+            if existing:
+                # Two renames on one filesystem: the old copy is only deleted
+                # (with the temporary folder) once the new one is in place.
+                previous = Path(temporary) / "previous"
+                self.folder.rename(previous)
+                try:
+                    staging.rename(self.folder)
+                except OSError:
+                    previous.rename(self.folder)
+                    raise
+            else:
                 staging.rename(self.folder)
-                created = True
+        created = not existing
         try:
             self._write_entry(menu, launch_entry)
         except OSError:

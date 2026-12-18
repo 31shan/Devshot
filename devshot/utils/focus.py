@@ -34,3 +34,22 @@ def activate_window(window: QWidget, target: QWidget | None = None) -> None:
     finally:
         if attached:
             user32.AttachThreadInput(thread, own_thread, False)
+
+
+def disable_window_animations(window: QWidget) -> None:
+    """Stop Windows from fading a window in and out (DWM transitions)."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    dwm_transitions_force_disabled = 3
+    try:
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+    except (AttributeError, OSError):
+        return
+    set_attribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    set_attribute.restype = ctypes.c_long
+    disabled = wintypes.BOOL(True)
+    set_attribute(int(window.winId()), dwm_transitions_force_disabled,
+                  ctypes.byref(disabled), ctypes.sizeof(disabled))

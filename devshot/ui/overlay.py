@@ -3,11 +3,11 @@
 from time import monotonic
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QMouseEvent, QPainter, QPen, QRegion
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QMouseEvent, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 from devshot.core.screenshot import DesktopSnapshot, ScreenFrame
-from devshot.utils.focus import activate_window
+from devshot.utils.focus import activate_window, disable_window_animations
 
 
 _LEFT = Qt.Key.Key_Left
@@ -21,6 +21,8 @@ _ACCELERATION_MS = 1200
 _REPEAT_DELAY_MS = 180
 _REPEAT_INTERVAL_MS = 16
 _MIN_SIZE = 20
+_GRAB_RETRY_MS = 40
+_GRAB_ATTEMPTS = 50  # About two seconds: the desktop may still hold the shortcut's grab.
 
 _DIM = QColor(0, 0, 0, 130)
 _ACCENT = QColor("#c0392b")
@@ -35,6 +37,17 @@ _CURSORS = {
     "ml": Qt.CursorShape.SizeHorCursor,
     "mr": Qt.CursorShape.SizeHorCursor,
 }
+
+
+def _bypass_window_manager() -> bool:
+    """On X11, show the overlay without the window manager so it appears instantly.
+
+    A managed window gets the compositor's open/close animations (GNOME zooms it
+    in and shrinks it away). Override-redirect windows are never animated, which
+    is how native screenshot tools behave. Wayland has no equivalent and uses the
+    desktop portal instead.
+    """
+    return QGuiApplication.platformName() == "xcb"
 
 
 def _repeat_step(elapsed_ms: float) -> int:
@@ -70,6 +83,10 @@ class DesktopOverlay(QObject):
         self._key_timer = QTimer(self)
         self._key_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._key_timer.timeout.connect(self._repeat_keys)
+        self._grab_attempts = 0
+        self._grab_timer = QTimer(self)
+        self._grab_timer.setSingleShot(True)
+        self._grab_timer.timeout.connect(self._grab_keyboard)
 
         start_rect = snapshot.frames[0].native_rect
         width = max(1, int(start_rect.width() * 0.4))
@@ -92,11 +109,31 @@ class DesktopOverlay(QObject):
 
     def show(self) -> None:
         for window in reversed(self._windows):
-            window.showFullScreen()
+            window.present()
 
     def activate(self) -> None:
-        if self._windows and not any(window.isActiveWindow() for window in self._windows):
+        if not self._windows:
+            return
+        if _bypass_window_manager():
+            # Override-redirect windows never receive focus from the window
+            # manager, so take the keyboard directly for Esc, Enter and arrows.
+            if not self._grab_timer.isActive():
+                self._grab_attempts = 0
+                self._grab_keyboard()
+        elif not any(window.isActiveWindow() for window in self._windows):
             activate_window(self._windows[0])
+
+    def _grab_keyboard(self) -> None:
+        if self._finished or not self._windows:
+            return
+        window = self._windows[0]
+        handle = window.windowHandle()
+        if handle is not None and window.isVisible() and handle.setKeyboardGrabEnabled(True):
+            window.grabKeyboard()  # Route Qt key events to this window as well.
+            return
+        self._grab_attempts += 1
+        if self._grab_attempts < _GRAB_ATTEMPTS:
+            self._grab_timer.start(_GRAB_RETRY_MS)
 
     def cancel(self) -> None:
         if self._dismiss():
@@ -107,7 +144,9 @@ class DesktopOverlay(QObject):
             return False
         self._finished = True
         self.reset_keys()
+        self._grab_timer.stop()
         for window in self._windows:
+            window.releaseKeyboard()
             window.hide()
             window.deleteLater()
         self._windows.clear()
@@ -234,12 +273,26 @@ class OverlayWindow(QWidget):
         self._desktop = desktop
         self._frame = frame
         self._show_hints = show_hints
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+        if _bypass_window_manager():
+            # Tool keeps the overlay out of the dock and Alt+Tab.
+            flags |= Qt.WindowType.BypassWindowManagerHint | Qt.WindowType.Tool
+        self.setWindowFlags(flags)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setScreen(frame.screen)
         self.setGeometry(frame.geometry)
+
+    def present(self) -> None:
+        if _bypass_window_manager():
+            # Without a window manager, the geometry set above is the full screen.
+            self.setGeometry(self._frame.geometry)
+            self.show()
+            self.raise_()
+        else:
+            disable_window_animations(self)
+            self.showFullScreen()
 
     def selection_changed(self, previous: QRect, current: QRect) -> None:
         previous_local = self._frame.overlay_rect(previous).toAlignedRect() if previous.isValid() else QRect()
@@ -280,7 +333,9 @@ class OverlayWindow(QWidget):
                      if area.adjusted(-4, -4, 4, 4).contains(position)), None)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.RightButton and not self._desktop.selecting:
+            self._desktop.cancel()  # Right-click cancels, as in other capture tools.
+        elif event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
             self._desktop.pointer_press(self._native_point(event), self._hit_handle(event.position()))
 
@@ -337,7 +392,7 @@ class OverlayWindow(QWidget):
                     self._draw_label(painter, f"{selection.width()} × {selection.height()}",
                                      round(local.left()) + 6, max(4, round(local.top()) - 27))
             if self._show_hints:
-                hint = "Drag to select  ·  Esc cancel"
+                hint = "Drag to select  ·  Esc or right-click to cancel"
                 if selection.isValid() and not self._desktop.selecting:
                     hint = "Enter confirm  ·  Hold arrows to expand faster  ·  Shift shrink  ·  Ctrl move  ·  Esc cancel"
                 width = painter.fontMetrics().horizontalAdvance(hint)
