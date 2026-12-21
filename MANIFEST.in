@@ -1,0 +1,11 @@
+include README.md HOW_TO_USE.md RELEASE.md THIRD_PARTY_NOTICES.md AGENTS.md
+include requirements.txt requirements-build.txt
+recursive-include scripts *.py *.sh Dockerfile.linux
+recursive-include tests *.py
+recursive-include licenses *.txt
+recursive-include .github *.yml
+global-exclude __pycache__ *.py[cod]
+prune venv
+prune build
+prune dist
+prune release

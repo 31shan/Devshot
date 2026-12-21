@@ -1,0 +1,11 @@
+.git
+venv
+.venv
+build
+dist
+release
+**/__pycache__
+*.pyc
+Memory.md
+Tips_and_Gotchas.md
+devshot_project_master_spec_and_roadmap.md
