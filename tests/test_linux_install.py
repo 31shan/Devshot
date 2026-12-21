@@ -75,6 +75,38 @@ class LinuxInstallationTests(unittest.TestCase):
             self.manager.install(broken)
         self.assertEqual(self.manager.executable.read_bytes(), b"application")
 
+    def test_failed_upgrade_restores_previous_version(self):
+        self.manager.install(self.bundle)
+        self.manager.set_start_at_login(True)
+        menu = self.manager.applications / "devshot.desktop"
+        menu.write_text("user's shortcut", encoding="utf-8")
+        (self.bundle / "Devshot").write_bytes(b"new application")
+        with self.assertRaisesRegex(OSError, "not managed"):
+            self.manager.install(self.bundle)
+        self.assertEqual(self.manager.executable.read_bytes(), b"application")
+        self.assertEqual(menu.read_text(encoding="utf-8"), "user's shortcut")
+        self.assertTrue(self.manager.starts_at_login())
+        self.assertFalse(list(self.manager.folder.parent.glob(".devshot-install-*")))
+
+    def test_failed_rollback_preserves_previous_version_for_recovery(self):
+        self.manager.install(self.bundle)
+        (self.bundle / "Devshot").write_bytes(b"new application")
+        original_rename = Path.rename
+
+        def rename(path, target):
+            if path.name == "previous":
+                raise OSError("could not restore")
+            return original_rename(path, target)
+
+        with patch.object(Path, "rename", rename), patch.object(
+            LinuxInstallation, "_write_entry", side_effect=OSError("menu failure")
+        ):
+            with self.assertRaisesRegex(OSError, "Recovery files remain"):
+                self.manager.install(self.bundle)
+        backups = list(self.manager.folder.parent.glob(".devshot-install-*/previous/Devshot"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"application")
+
     def test_foreign_shortcut_is_preserved_and_install_rolls_back(self):
         self.manager.applications.mkdir(parents=True)
         menu = self.manager.applications / "devshot.desktop"

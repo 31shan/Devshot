@@ -211,7 +211,7 @@ def _write_tables(db: _MsiDatabase, catalog, product_code: str) -> None:
         ("ProductName", "Devshot"), ("ProductVersion", __version__),
         ("Manufacturer", "Devshot"), ("UpgradeCode", _guid(_UPGRADE_ID)),
         ("LIMITUI", "1"), ("ARPNOMODIFY", "1"), ("ARPPRODUCTICON", "Devshot.exe"),
-        ("SecureCustomProperties", "DEVSHOT_UPGRADE_FOUND"),
+        ("SecureCustomProperties", "DEVSHOT_UPGRADE_FOUND;DEVSHOT_STARTUP_FOUND"),
     ])
     # Major upgrade: a newer MSI finds any older Devshot (same UpgradeCode) and
     # removes it first, so versions never pile up side by side in Apps.
@@ -219,6 +219,20 @@ def _write_tables(db: _MsiDatabase, catalog, product_code: str) -> None:
     db.table("Upgrade", "UpgradeCode VersionMin VersionMax Language Attributes Remove ActionProperty",
              "s38 S20 S20 S255 i4 S255 s72", "UpgradeCode VersionMin VersionMax Language Attributes",
              [(_guid(_UPGRADE_ID), "", __version__, "", 1, "", "DEVSHOT_UPGRADE_FOUND")])
+    # Remember the user's opt-in before RemoveExistingProducts deletes the old
+    # Startup link. AppSearch uses the redirected per-user Startup folder.
+    db.table("Signature", "Signature FileName MinVersion MaxVersion MinSize MaxSize MinDate MaxDate Languages",
+             "s72 s255 S20 S20 I4 I4 I4 I4 S255", "Signature",
+             [("DevshotStartupLink", "DEVBAC~1|" + STARTUP_LINK, "", "", "", "", "", "", "")])
+    db.table("DrLocator", "Signature_ Parent Path Depth", "s72 S72 S255 I2", "Signature_ Parent Path",
+             [("DevshotStartupLink", "", "[StartupFolder]", 0)])
+    db.table("AppSearch", "Property Signature_", "s72 s72", "Property Signature_",
+             [("DEVSHOT_STARTUP_FOUND", "DevshotStartupLink")])
+    # A conditional component restores the shortcut only for opted-in upgrades.
+    components.append(("C_Startup", _guid(uuid.uuid5(_UPGRADE_ID, "startup-shortcut")), "StartupFolder",
+                       260, "DEVSHOT_UPGRADE_FOUND AND DEVSHOT_STARTUP_FOUND", "R_Startup"))
+    registry.append(("R_Startup", 1, INSTALL_KEY + r"\Components", "C_Startup", "1", "C_Startup"))
+    feature_components.append(("Devshot", "C_Startup"))
     db.table("Directory", "Directory Directory_Parent DefaultDir", "s72 S72 l255", "Directory", directories)
     db.table("Component", "Component ComponentId Directory_ Attributes Condition KeyPath",
              "s72 S38 s72 i2 S255 S72", "Component", components)
@@ -241,6 +255,8 @@ def _write_tables(db: _MsiDatabase, catalog, product_code: str) -> None:
                   "", "Open Devshot", "", "", "", 1, "INSTALLDIR"),
                  ("StartupTemplate", "INSTALLDIR", "DEVSTA~1|" + STARTUP_TEMPLATE, "C_INSTALLDIR",
                   "[#DevshotExe]", "--background", "Start Devshot in the system tray", "", "", "", 1, "INSTALLDIR"),
+                 ("RestoreStartup", "StartupFolder", "DEVBAC~1|" + STARTUP_LINK, "C_Startup",
+                  "[#DevshotExe]", "--background", "Start Devshot in the system tray", "", "", "", 1, "INSTALLDIR"),
              ])
     db.table("RemoveFile", "FileKey Component_ FileName DirProperty InstallMode",
              "s72 s72 L255 s72 i2", "FileKey",
@@ -255,6 +271,7 @@ def _write_tables(db: _MsiDatabase, catalog, product_code: str) -> None:
     ])
     db.table("InstallExecuteSequence", "Action Condition Sequence", "s72 S255 I2", "Action", [
         ("FindRelatedProducts", "", 25),
+        ("AppSearch", "DEVSHOT_UPGRADE_FOUND AND NOT Installed", 400),
         ("ValidateProductID", "", 700), ("CostInitialize", "", 800), ("FileCost", "", 900),
         ("CostFinalize", "", 1000), ("MigrateFeatureStates", "", 1200),
         ("QuitOldDevshot", "DEVSHOT_UPGRADE_FOUND AND NOT Installed", 1300),

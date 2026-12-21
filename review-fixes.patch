@@ -1,0 +1,344 @@
+diff --git a/devshot/main.py b/devshot/main.py
+--- a/devshot/main.py
++++ b/devshot/main.py
+@@ -6,6 +6,7 @@
+ 
+ import argparse
+ import os
++import subprocess
+ import sys
+ from pathlib import Path
+ 
+@@ -358,8 +359,8 @@
+                 raise OSError(f"{linux_shortcut.LABEL} is already used by {taken_by}. "
+                               "Free it in Settings → Keyboard, then click “Set up” again.")
+             linux_shortcut.bind(command)
+-        except OSError as exc:
+-            QMessageBox.warning(self, "Keyboard shortcut", str(exc))
++        except (OSError, subprocess.SubprocessError) as exc:
++            QMessageBox.warning(self, "Keyboard shortcut", f"Could not set up the shortcut: {exc}")
+             return
+         self._update_shortcut_button()
+         self._status.setText(f"Ready — press {linux_shortcut.LABEL} anywhere to take a screenshot")
+@@ -570,16 +571,17 @@
+ # ── Entry point ───────────────────────────────────────────────────────────────
+ 
+ def _quit_running_instance(app: QApplication, timeout: float = 5.0) -> None:
+-    """Ask a running Devshot to quit and wait briefly for it to exit."""
++    """Require the running Devshot to quit before replacing its files."""
+     probe = AppInstance(app)
+     try:
+         if probe.start_or_forward("quit"):
+-            probe.close()  # Nothing else is running.
+-            return
+-    except RuntimeError:
+-        return
+-    # A busy instance (mid-capture) keeps running; it updates on its next start.
+-    probe.wait_until_free(timeout)
++            return  # Nothing else is running.
++        if not probe.wait_until_free(timeout):
++            raise OSError("Devshot is still running. Finish your capture or quit Devshot, then retry setup.")
++    except RuntimeError as exc:
++        raise OSError("Could not close the running Devshot. Quit Devshot, then retry setup.") from exc
++    finally:
++        probe.close()
+ 
+ 
+ def main() -> None:
+diff --git a/devshot/utils/linux_install.py b/devshot/utils/linux_install.py
+--- a/devshot/utils/linux_install.py
++++ b/devshot/utils/linux_install.py
+@@ -129,29 +129,35 @@
+         if not (bundle / "Devshot").is_file() or not (bundle / "_internal").is_dir():
+             raise OSError("The downloaded Devshot bundle is incomplete.")
+         self.folder.parent.mkdir(parents=True, exist_ok=True)
+-        with tempfile.TemporaryDirectory(prefix=".devshot-install-", dir=self.folder.parent) as temporary:
+-            staging = Path(temporary) / "payload"
++        temporary = Path(tempfile.mkdtemp(prefix=".devshot-install-", dir=self.folder.parent))
++        staging = temporary / "payload"
++        previous = temporary / "previous"
++        installed = False
++        keep_backup = False
++        try:
+             shutil.copytree(bundle, staging, symlinks=True)
+             (staging / _MARKER).write_text(f"{_INSTALL_ID}\n{__version__}\n", encoding="utf-8")
+             if existing:
+-                # Two renames on one filesystem: the old copy is only deleted
+-                # (with the temporary folder) once the new one is in place.
+-                previous = Path(temporary) / "previous"
+                 self.folder.rename(previous)
++            try:
++                staging.rename(self.folder)
++                installed = True
++                self._write_entry(menu, launch_entry)
++            except OSError:
+                 try:
+-                    staging.rename(self.folder)
+-                except OSError:
+-                    previous.rename(self.folder)
+-                    raise
+-            else:
+-                staging.rename(self.folder)
+-        created = not existing
+-        try:
+-            self._write_entry(menu, launch_entry)
+-        except OSError:
+-            if created:
+-                shutil.rmtree(self.folder)
+-            raise
++                    if installed:
++                        self.folder.rename(staging)
++                    if existing:
++                        previous.rename(self.folder)
++                except OSError as exc:
++                    keep_backup = True
++                    raise OSError(f"Could not roll back the installation. Recovery files remain in {temporary}.") from exc
++                raise
++        finally:
++            # Retain the previous version until both the payload and menu entry
++            # have been installed. If rollback itself fails, preserve the backup.
++            if not keep_backup:
++                shutil.rmtree(temporary, ignore_errors=True)
+         if self.desktop is not None:
+             try:
+                 self._write_entry(self.desktop / _ENTRY_NAME, launch_entry, 0o755)
+diff --git a/scripts/build_windows_installer.py b/scripts/build_windows_installer.py
+--- a/scripts/build_windows_installer.py
++++ b/scripts/build_windows_installer.py
+@@ -211,7 +211,7 @@
+         ("ProductName", "Devshot"), ("ProductVersion", __version__),
+         ("Manufacturer", "Devshot"), ("UpgradeCode", _guid(_UPGRADE_ID)),
+         ("LIMITUI", "1"), ("ARPNOMODIFY", "1"), ("ARPPRODUCTICON", "Devshot.exe"),
+-        ("SecureCustomProperties", "DEVSHOT_UPGRADE_FOUND"),
++        ("SecureCustomProperties", "DEVSHOT_UPGRADE_FOUND;DEVSHOT_STARTUP_FOUND"),
+     ])
+     # Major upgrade: a newer MSI finds any older Devshot (same UpgradeCode) and
+     # removes it first, so versions never pile up side by side in Apps.
+@@ -219,6 +219,20 @@
+     db.table("Upgrade", "UpgradeCode VersionMin VersionMax Language Attributes Remove ActionProperty",
+              "s38 S20 S20 S255 i4 S255 s72", "UpgradeCode VersionMin VersionMax Language Attributes",
+              [(_guid(_UPGRADE_ID), "", __version__, "", 1, "", "DEVSHOT_UPGRADE_FOUND")])
++    # Remember the user's opt-in before RemoveExistingProducts deletes the old
++    # Startup link. AppSearch uses the redirected per-user Startup folder.
++    db.table("Signature", "Signature FileName MinVersion MaxVersion MinSize MaxSize MinDate MaxDate Languages",
++             "s72 s255 S20 S20 I4 I4 I4 I4 S255", "Signature",
++             [("DevshotStartupLink", "DEVBAC~1|" + STARTUP_LINK, "", "", "", "", "", "", "")])
++    db.table("DrLocator", "Signature_ Parent Path Depth", "s72 S72 S255 I2", "Signature_ Parent Path",
++             [("DevshotStartupLink", "", "[StartupFolder]", 0)])
++    db.table("AppSearch", "Property Signature_", "s72 s72", "Property Signature_",
++             [("DEVSHOT_STARTUP_FOUND", "DevshotStartupLink")])
++    # A conditional component restores the shortcut only for opted-in upgrades.
++    components.append(("C_Startup", _guid(uuid.uuid5(_UPGRADE_ID, "startup-shortcut")), "StartupFolder",
++                       260, "DEVSHOT_UPGRADE_FOUND AND DEVSHOT_STARTUP_FOUND", "R_Startup"))
++    registry.append(("R_Startup", 1, INSTALL_KEY + r"\Components", "C_Startup", "1", "C_Startup"))
++    feature_components.append(("Devshot", "C_Startup"))
+     db.table("Directory", "Directory Directory_Parent DefaultDir", "s72 S72 l255", "Directory", directories)
+     db.table("Component", "Component ComponentId Directory_ Attributes Condition KeyPath",
+              "s72 S38 s72 i2 S255 S72", "Component", components)
+@@ -241,6 +255,8 @@
+                   "", "Open Devshot", "", "", "", 1, "INSTALLDIR"),
+                  ("StartupTemplate", "INSTALLDIR", "DEVSTA~1|" + STARTUP_TEMPLATE, "C_INSTALLDIR",
+                   "[#DevshotExe]", "--background", "Start Devshot in the system tray", "", "", "", 1, "INSTALLDIR"),
++                 ("RestoreStartup", "StartupFolder", "DEVBAC~1|" + STARTUP_LINK, "C_Startup",
++                  "[#DevshotExe]", "--background", "Start Devshot in the system tray", "", "", "", 1, "INSTALLDIR"),
+              ])
+     db.table("RemoveFile", "FileKey Component_ FileName DirProperty InstallMode",
+              "s72 s72 L255 s72 i2", "FileKey",
+@@ -255,6 +271,7 @@
+     ])
+     db.table("InstallExecuteSequence", "Action Condition Sequence", "s72 S255 I2", "Action", [
+         ("FindRelatedProducts", "", 25),
++        ("AppSearch", "DEVSHOT_UPGRADE_FOUND AND NOT Installed", 400),
+         ("ValidateProductID", "", 700), ("CostInitialize", "", 800), ("FileCost", "", 900),
+         ("CostFinalize", "", 1000), ("MigrateFeatureStates", "", 1200),
+         ("QuitOldDevshot", "DEVSHOT_UPGRADE_FOUND AND NOT Installed", 1300),
+diff --git a/scripts/check_windows_installer.py b/scripts/check_windows_installer.py
+--- a/scripts/check_windows_installer.py
++++ b/scripts/check_windows_installer.py
+@@ -3,14 +3,17 @@
+ import os
+ import subprocess
+ import sys
++import tempfile
+ import winreg
+ from pathlib import Path
++from unittest.mock import patch
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT))
+ 
+ from devshot import __version__
+ from devshot.utils.windows_install import INSTALL_KEY, STARTUP_TEMPLATE, WindowsInstallation
++from scripts import build_windows_installer
+ 
+ 
+ def _registration() -> tuple[Path, str] | None:
+@@ -19,6 +22,45 @@
+             return Path(winreg.QueryValueEx(key, "Executable")[0]), winreg.QueryValueEx(key, "ProductCode")[0]
+     except FileNotFoundError:
+         return None
++
++
++def _check_upgrade(installer: Path, logs: Path, folder: Path, startup: Path) -> None:
++    # Generate an older MSI using the same payload and UpgradeCode so the
++    # real Windows Installer upgrade path is exercised without downloading a release.
++    with tempfile.TemporaryDirectory(prefix="msi-upgrade-test-", dir=logs) as temporary:
++        with patch.object(build_windows_installer, "__version__", "0.0.1"):
++            previous = build_windows_installer.build_installer(
++                ROOT / "dist" / "Devshot", Path(temporary), logs / "Devshot.ico"
++            )
++        for enabled in (False, True):
++            case = "enabled" if enabled else "disabled"
++            settings = ["/qn", "/norestart", "/l*v"]
++            try:
++                subprocess.run(["msiexec.exe", "/i", str(previous), *settings,
++                                str(logs / f"msi-test-previous-{case}.log")], check=True, timeout=120)
++                registered = _registration()
++                assert registered is not None
++                exe, old_product = registered
++                assert exe == folder / "Devshot.exe"
++                manager = WindowsInstallation(folder, old_product)
++                manager.set_start_at_login(enabled)
++                assert manager.starts_at_login() == enabled
++
++                subprocess.run(["msiexec.exe", "/i", str(installer), *settings,
++                                str(logs / f"msi-test-upgrade-{case}.log")], check=True, timeout=120)
++                registered = _registration()
++                assert registered is not None
++                exe, new_product = registered
++                assert exe == folder / "Devshot.exe" and exe.is_file()
++                assert new_product != old_product
++                assert WindowsInstallation(folder, new_product).starts_at_login() == enabled
++            finally:
++                registered = _registration()
++                if registered is not None:
++                    subprocess.run(["msiexec.exe", "/x", registered[1], *settings,
++                                    str(logs / f"msi-test-upgrade-uninstall-{case}.log")],
++                                   check=True, timeout=120)
++            assert not folder.exists() and not startup.exists() and _registration() is None
+ 
+ 
+ def main() -> None:
+@@ -55,7 +97,8 @@
+             subprocess.run(["msiexec.exe", "/x", product, *settings, str(logs / "msi-test-uninstall.log")],
+                            check=True, timeout=120)
+     assert not folder.exists() and not startup.exists() and _registration() is None
+-    print("Per-user setup, packaged rendering, and startup/uninstall cleanup passed.")
++    _check_upgrade(installer, logs, folder, startup)
++    print("Per-user setup, packaged rendering, startup preservation during upgrades, and uninstall cleanup passed.")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_linux_install.py b/tests/test_linux_install.py
+--- a/tests/test_linux_install.py
++++ b/tests/test_linux_install.py
+@@ -74,6 +74,38 @@
+         with self.assertRaisesRegex(OSError, "incomplete"):
+             self.manager.install(broken)
+         self.assertEqual(self.manager.executable.read_bytes(), b"application")
++
++    def test_failed_upgrade_restores_previous_version(self):
++        self.manager.install(self.bundle)
++        self.manager.set_start_at_login(True)
++        menu = self.manager.applications / "devshot.desktop"
++        menu.write_text("user's shortcut", encoding="utf-8")
++        (self.bundle / "Devshot").write_bytes(b"new application")
++        with self.assertRaisesRegex(OSError, "not managed"):
++            self.manager.install(self.bundle)
++        self.assertEqual(self.manager.executable.read_bytes(), b"application")
++        self.assertEqual(menu.read_text(encoding="utf-8"), "user's shortcut")
++        self.assertTrue(self.manager.starts_at_login())
++        self.assertFalse(list(self.manager.folder.parent.glob(".devshot-install-*")))
++
++    def test_failed_rollback_preserves_previous_version_for_recovery(self):
++        self.manager.install(self.bundle)
++        (self.bundle / "Devshot").write_bytes(b"new application")
++        original_rename = Path.rename
++
++        def rename(path, target):
++            if path.name == "previous":
++                raise OSError("could not restore")
++            return original_rename(path, target)
++
++        with patch.object(Path, "rename", rename), patch.object(
++            LinuxInstallation, "_write_entry", side_effect=OSError("menu failure")
++        ):
++            with self.assertRaisesRegex(OSError, "Recovery files remain"):
++                self.manager.install(self.bundle)
++        backups = list(self.manager.folder.parent.glob(".devshot-install-*/previous/Devshot"))
++        self.assertEqual(len(backups), 1)
++        self.assertEqual(backups[0].read_bytes(), b"application")
+ 
+     def test_foreign_shortcut_is_preserved_and_install_rolls_back(self):
+         self.manager.applications.mkdir(parents=True)
+diff --git a/tests/test_platform.py b/tests/test_platform.py
+--- a/tests/test_platform.py
++++ b/tests/test_platform.py
+@@ -12,6 +12,7 @@
+ from PySide6.QtDBus import QDBusMessage, QDBusVariant
+ 
+ from devshot.core.portal import PortalCapture
++from devshot.main import _quit_running_instance
+ from devshot.utils.hotkey import GlobalHotkeyManager
+ from devshot.utils.instance import AppInstance
+ 
+@@ -102,6 +103,31 @@
+ 
+ 
+ class InstanceTests(unittest.TestCase):
++    def test_upgrade_requires_running_instance_to_exit(self):
++        with patch("devshot.main.AppInstance") as factory:
++            instance = factory.return_value
++            instance.start_or_forward.return_value = False
++            instance.wait_until_free.return_value = False
++            with self.assertRaisesRegex(OSError, "still running"):
++                _quit_running_instance(APP, timeout=0.01)
++            instance.close.assert_called_once()
++
++    def test_upgrade_reports_unresponsive_instance(self):
++        with patch("devshot.main.AppInstance") as factory:
++            instance = factory.return_value
++            instance.start_or_forward.side_effect = RuntimeError("not responding")
++            with self.assertRaisesRegex(OSError, "Could not close"):
++                _quit_running_instance(APP)
++            instance.close.assert_called_once()
++
++    def test_upgrade_can_continue_after_instance_exits(self):
++        with patch("devshot.main.AppInstance") as factory:
++            instance = factory.return_value
++            instance.start_or_forward.return_value = False
++            instance.wait_until_free.return_value = True
++            _quit_running_instance(APP)
++            instance.close.assert_called_once()
++
+     def test_second_process_forwards_without_starting_a_second_instance(self):
+         name = "devshot_test_" + uuid.uuid4().hex
+         temporary = tempfile.TemporaryDirectory()
+diff --git a/tests/test_ui.py b/tests/test_ui.py
+--- a/tests/test_ui.py
++++ b/tests/test_ui.py
+@@ -1,3 +1,4 @@
++import subprocess
+ import tempfile
+ import unittest
+ from pathlib import Path
+@@ -221,6 +222,19 @@
+         self.assertIsNone(self.launcher._editor)
+         self.assertFalse(self.launcher._capture_active)
+         self.assertTrue(self.launcher.isVisible())
++
++    def test_gnome_shortcut_timeout_is_reported(self):
++        from devshot.utils.linux_install import LinuxInstallation
++
++        with tempfile.TemporaryDirectory() as folder:
++            root = Path(folder)
++            self.launcher._installation = LinuxInstallation(root / "app", root / "menu", root / "startup")
++            with patch("devshot.main.linux_shortcut.available", return_value=True), patch(
++                "devshot.main.linux_shortcut._gsettings", side_effect=subprocess.TimeoutExpired("gsettings", 5)
++            ), patch("devshot.main.QMessageBox.warning") as warning:
++                self.launcher.offer_shortcut(ask=False)
++            warning.assert_called_once()
++            self.assertIn("Could not set up", warning.call_args.args[2])
+ 
+     def test_capture_failure_recovers_controls(self):
+         self.launcher._capture_active = True

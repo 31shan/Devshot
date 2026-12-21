@@ -129,29 +129,35 @@ class LinuxInstallation:
         if not (bundle / "Devshot").is_file() or not (bundle / "_internal").is_dir():
             raise OSError("The downloaded Devshot bundle is incomplete.")
         self.folder.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".devshot-install-", dir=self.folder.parent) as temporary:
-            staging = Path(temporary) / "payload"
+        temporary = Path(tempfile.mkdtemp(prefix=".devshot-install-", dir=self.folder.parent))
+        staging = temporary / "payload"
+        previous = temporary / "previous"
+        installed = False
+        keep_backup = False
+        try:
             shutil.copytree(bundle, staging, symlinks=True)
             (staging / _MARKER).write_text(f"{_INSTALL_ID}\n{__version__}\n", encoding="utf-8")
             if existing:
-                # Two renames on one filesystem: the old copy is only deleted
-                # (with the temporary folder) once the new one is in place.
-                previous = Path(temporary) / "previous"
                 self.folder.rename(previous)
-                try:
-                    staging.rename(self.folder)
-                except OSError:
-                    previous.rename(self.folder)
-                    raise
-            else:
+            try:
                 staging.rename(self.folder)
-        created = not existing
-        try:
-            self._write_entry(menu, launch_entry)
-        except OSError:
-            if created:
-                shutil.rmtree(self.folder)
-            raise
+                installed = True
+                self._write_entry(menu, launch_entry)
+            except OSError:
+                try:
+                    if installed:
+                        self.folder.rename(staging)
+                    if existing:
+                        previous.rename(self.folder)
+                except OSError as exc:
+                    keep_backup = True
+                    raise OSError(f"Could not roll back the installation. Recovery files remain in {temporary}.") from exc
+                raise
+        finally:
+            # Retain the previous version until both the payload and menu entry
+            # have been installed. If rollback itself fails, preserve the backup.
+            if not keep_backup:
+                shutil.rmtree(temporary, ignore_errors=True)
         if self.desktop is not None:
             try:
                 self._write_entry(self.desktop / _ENTRY_NAME, launch_entry, 0o755)

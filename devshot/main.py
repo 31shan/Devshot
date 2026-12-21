@@ -6,6 +6,7 @@ capture to the desktop portal. Both flows open the same annotation editor.
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -358,8 +359,8 @@ class LauncherWindow(QWidget):
                 raise OSError(f"{linux_shortcut.LABEL} is already used by {taken_by}. "
                               "Free it in Settings → Keyboard, then click “Set up” again.")
             linux_shortcut.bind(command)
-        except OSError as exc:
-            QMessageBox.warning(self, "Keyboard shortcut", str(exc))
+        except (OSError, subprocess.SubprocessError) as exc:
+            QMessageBox.warning(self, "Keyboard shortcut", f"Could not set up the shortcut: {exc}")
             return
         self._update_shortcut_button()
         self._status.setText(f"Ready — press {linux_shortcut.LABEL} anywhere to take a screenshot")
@@ -570,16 +571,17 @@ class LauncherWindow(QWidget):
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def _quit_running_instance(app: QApplication, timeout: float = 5.0) -> None:
-    """Ask a running Devshot to quit and wait briefly for it to exit."""
+    """Require the running Devshot to quit before replacing its files."""
     probe = AppInstance(app)
     try:
         if probe.start_or_forward("quit"):
-            probe.close()  # Nothing else is running.
-            return
-    except RuntimeError:
-        return
-    # A busy instance (mid-capture) keeps running; it updates on its next start.
-    probe.wait_until_free(timeout)
+            return  # Nothing else is running.
+        if not probe.wait_until_free(timeout):
+            raise OSError("Devshot is still running. Finish your capture or quit Devshot, then retry setup.")
+    except RuntimeError as exc:
+        raise OSError("Could not close the running Devshot. Quit Devshot, then retry setup.") from exc
+    finally:
+        probe.close()
 
 
 def main() -> None:

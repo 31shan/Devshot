@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -221,6 +222,19 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNone(self.launcher._editor)
         self.assertFalse(self.launcher._capture_active)
         self.assertTrue(self.launcher.isVisible())
+
+    def test_gnome_shortcut_timeout_is_reported(self):
+        from devshot.utils.linux_install import LinuxInstallation
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.launcher._installation = LinuxInstallation(root / "app", root / "menu", root / "startup")
+            with patch("devshot.main.linux_shortcut.available", return_value=True), patch(
+                "devshot.main.linux_shortcut._gsettings", side_effect=subprocess.TimeoutExpired("gsettings", 5)
+            ), patch("devshot.main.QMessageBox.warning") as warning:
+                self.launcher.offer_shortcut(ask=False)
+            warning.assert_called_once()
+            self.assertIn("Could not set up", warning.call_args.args[2])
 
     def test_capture_failure_recovers_controls(self):
         self.launcher._capture_active = True

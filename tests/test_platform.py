@@ -12,6 +12,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtDBus import QDBusMessage, QDBusVariant
 
 from devshot.core.portal import PortalCapture
+from devshot.main import _quit_running_instance
 from devshot.utils.hotkey import GlobalHotkeyManager
 from devshot.utils.instance import AppInstance
 
@@ -102,6 +103,31 @@ class PortalTests(unittest.TestCase):
 
 
 class InstanceTests(unittest.TestCase):
+    def test_upgrade_requires_running_instance_to_exit(self):
+        with patch("devshot.main.AppInstance") as factory:
+            instance = factory.return_value
+            instance.start_or_forward.return_value = False
+            instance.wait_until_free.return_value = False
+            with self.assertRaisesRegex(OSError, "still running"):
+                _quit_running_instance(APP, timeout=0.01)
+            instance.close.assert_called_once()
+
+    def test_upgrade_reports_unresponsive_instance(self):
+        with patch("devshot.main.AppInstance") as factory:
+            instance = factory.return_value
+            instance.start_or_forward.side_effect = RuntimeError("not responding")
+            with self.assertRaisesRegex(OSError, "Could not close"):
+                _quit_running_instance(APP)
+            instance.close.assert_called_once()
+
+    def test_upgrade_can_continue_after_instance_exits(self):
+        with patch("devshot.main.AppInstance") as factory:
+            instance = factory.return_value
+            instance.start_or_forward.return_value = False
+            instance.wait_until_free.return_value = True
+            _quit_running_instance(APP)
+            instance.close.assert_called_once()
+
     def test_second_process_forwards_without_starting_a_second_instance(self):
         name = "devshot_test_" + uuid.uuid4().hex
         temporary = tempfile.TemporaryDirectory()
