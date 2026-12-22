@@ -116,6 +116,62 @@ class CanvasTests(unittest.TestCase):
             QTest.mouseRelease(self.canvas, Qt.MouseButton.LeftButton, pos=self.canvas._to_widget(end))
         self.assertEqual(len(self.canvas.objects()), 2)
 
+    def drag(self, start, end):
+        start, end = self.canvas._to_widget(start), self.canvas._to_widget(end)
+        QTest.mousePress(self.canvas, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(self.canvas, end)
+        QTest.mouseRelease(self.canvas, Qt.MouseButton.LeftButton, pos=end)
+
+    def test_new_line_can_be_moved_and_its_ends_dragged_without_select(self):
+        for tool in (ToolType.LINE, ToolType.ARROW):
+            with self.subTest(tool=tool):
+                self.canvas.set_tool(tool)
+                before = len(self.canvas.objects())
+                self.drag(QPoint(20, 60), QPoint(120, 60))
+                obj = self.canvas.objects()[-1]
+                self.drag(QPoint(70, 60), QPoint(80, 75))
+                self.assertEqual((obj._start, obj._end), (QPoint(30, 75), QPoint(130, 75)))
+                self.drag(QPoint(30, 75), QPoint(30, 95))
+                self.assertEqual((obj._start, obj._end), (QPoint(30, 95), QPoint(130, 75)))
+                self.assertEqual(len(self.canvas.objects()), before + 1)
+
+    def test_new_shape_moves_by_outline_but_inside_stays_drawable(self):
+        self.drag(QPoint(20, 20), QPoint(140, 120))
+        self.drag(QPoint(50, 20), QPoint(55, 25))
+        self.assertEqual(len(self.canvas.objects()), 1)
+        self.assertEqual(self.canvas.objects()[0]._start, QPoint(25, 25))
+        self.drag(QPoint(60, 60), QPoint(100, 90))
+        self.assertEqual(len(self.canvas.objects()), 2)
+
+    def test_select_moves_an_unselected_shape_in_one_drag(self):
+        self.drag(QPoint(20, 20), QPoint(100, 90))
+        self.canvas.set_tool(ToolType.CIRCLE)
+        self.canvas.set_tool(ToolType.SELECT)
+        self.assertIsNone(self.canvas._selected)
+        self.drag(QPoint(60, 55), QPoint(70, 65))
+        self.assertEqual(self.canvas.objects()[0]._start, QPoint(30, 30))
+
+    def test_pen_strokes_can_start_on_the_previous_stroke(self):
+        self.canvas.set_tool(ToolType.FREEHAND)
+        self.drag(QPoint(20, 20), QPoint(60, 60))
+        self.drag(QPoint(60, 60), QPoint(90, 20))
+        self.assertEqual(len(self.canvas.objects()), 2)
+
+    def test_actual_size_view_shows_exact_pixels_and_scrolls(self):
+        self.canvas.resize(180, 200)
+        APP.processEvents()
+        self.assertLess(self.canvas._scale, 1)
+        self.assertIn("shrunk", self.canvas._zoom_badge.text())
+        self.canvas.toggle_actual_size()
+        self.assertEqual(self.canvas._image_rect.size(), self.canvas._pixmap.size())
+        self.canvas._pan = QPoint(9999, 0)
+        self.canvas._refresh_layout()
+        self.assertEqual(self.canvas._image_rect.left(), 40)
+        self.assertEqual(self.canvas._to_widget(QPoint(7, 9)) - self.canvas._image_rect.topLeft(),
+                         QPoint(7, 9))
+        self.canvas.toggle_actual_size()
+        self.assertLess(self.canvas._scale, 1)
+
     def test_click_does_not_add_an_invisible_annotation(self):
         for tool in (ToolType.ARROW, ToolType.FREEHAND, ToolType.LINE):
             with self.subTest(tool=tool):
@@ -183,6 +239,21 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(all(not sc.isEnabled() for sc in shortcuts))
         self.editor._canvas._commit_text()
         self.assertTrue(all(sc.isEnabled() for sc in shortcuts))
+
+    def test_undo_redo_buttons_follow_history(self):
+        canvas = self.editor._canvas
+        undo, redo = (self.editor._toolbar._history_buttons[k] for k in ("undo", "redo"))
+        self.assertFalse(undo.isEnabled() or redo.isEnabled())
+        canvas._objects.append(TextObject(QPoint(5, 5), "x"))
+        canvas._record()
+        self.assertTrue(undo.isEnabled())
+        undo.click()
+        self.assertEqual(canvas.objects(), [])
+        self.assertFalse(undo.isEnabled())
+        redo.click()
+        self.assertEqual(len(canvas.objects()), 1)
+        self.assertFalse(redo.isEnabled())
+        undo.click()
 
     def test_close_confirms_unexported_annotations(self):
         self.editor._canvas._objects.append(TextObject(QPoint(5, 5), "keep me"))

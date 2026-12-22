@@ -58,12 +58,13 @@ class AnnotationToolbar(QWidget):
     """
 
     tool_changed     = Signal(object)   # ToolType
-    action_triggered = Signal(str)       # 'copy', 'save', 'copy_save'
+    action_triggered = Signal(str)       # 'undo', 'redo', 'copy', 'save', 'copy_save'
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._buttons: dict[ToolType, QPushButton] = {}
         self._export_hints: list[QLabel] = []
+        self._history_buttons: dict[str, QPushButton] = {}
         self._setup_ui()
 
     # ── UI construction ───────────────────────────────────────────────────
@@ -111,12 +112,14 @@ class AnnotationToolbar(QWidget):
         # ── Right: output action buttons ──────────────────────────────────
         actions = QHBoxLayout()
         actions.setSpacing(6)
-        export_actions = (
+        toolbar_actions = (
+            ("undo", "Undo", "Undo the last change", "Ctrl+Z"),
+            ("redo", "Redo", "Redo the last undone change", "Ctrl+Y"),
             ("copy", "Copy", "Copy to clipboard and keep editing", "Ctrl+C"),
             ("save", "Save", "Save a PNG and close", "Ctrl+S"),
             ("copy_save", "Copy + Save", "Copy, save a PNG, and close", "Enter"),
         )
-        for action_id, label, description, shortcut in export_actions:
+        for action_id, label, description, shortcut in toolbar_actions:
             btn = QPushButton(label)
             btn.setToolTip(f"{description} ({shortcut})")
             btn.setAccessibleDescription(f"{description} ({shortcut})")
@@ -160,11 +163,19 @@ class AnnotationToolbar(QWidget):
             btn.clicked.connect(
                 lambda _checked, aid=action_id: self.action_triggered.emit(aid)
             )
+            if action_id in ("undo", "redo"):
+                # Canvas keys keep working after a click, and a button that
+                # becomes disabled cannot strand the keyboard focus.
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                self._history_buttons[action_id] = btn
             actions.addWidget(btn)
+            if action_id == "redo":
+                actions.addSpacing(12)
         row.addLayout(actions)
 
         self._style_tool_buttons()
         self.set_active(ToolType.RECT)
+        self.set_history_enabled(False, False)
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -173,6 +184,11 @@ class AnnotationToolbar(QWidget):
         button = self._buttons.get(tool)
         if button is not None:
             button.setChecked(True)
+
+    def set_history_enabled(self, can_undo: bool, can_redo: bool) -> None:
+        """Enable Undo/Redo only when there is something to undo/redo."""
+        self._history_buttons["undo"].setEnabled(can_undo)
+        self._history_buttons["redo"].setEnabled(can_redo)
 
     def set_export_shortcuts_enabled(self, enabled: bool) -> None:
         """Reflect whether the editor can currently use the shown shortcuts."""

@@ -57,20 +57,25 @@ in Devshot's editor, without Devshot's keyboard-selection overlay.
 
 Choose a toolbar button or press **R** rectangle, **C** ellipse, **A** arrow,
 **L** line, **F** pen, **T** text, **B** blur, or **H** highlight.
-Click-drag to draw shapes, including over existing annotations. Press **V** or
-choose **Select**, then click an annotation to select it. Drag the selected
-annotation to move it. Exports exclude selection rings and handles.
+Click-drag to draw shapes, including over existing annotations. A new shape
+shows a dashed box: drag its outline to move it, or a handle to resize it,
+without changing tools. Press **V** or choose **Select** to show a box around
+every annotation and drag any of them. Pen strokes move only with **Select**.
+Exports exclude boxes and handles.
 
 Drag handles to resize rectangles, ellipses, arrows, lines, blur, and highlights.
-For arrows/lines, left-side handles move the start and right-side handles move
-the end. Text and freehand strokes can move but have no resize handles.
+Arrows and lines have one handle at each end. Text and freehand strokes can move but have no resize handles.
 
 For text, press **T** and click, or double-click empty image space. Type a
 single-line label and press Enter. Double-click an existing text label to edit
 it. Clicking elsewhere commits typing; Escape cancels typing. While typing,
 copy and undo shortcuts belong to the text input.
 
-Use **Ctrl+Z** to undo and **Ctrl+Y** or **Ctrl+Shift+Z** to redo. A completed
+A large capture is shrunk to fit the editor. The label under the image shows
+the preview size; click it or press **Ctrl+1** to view actual pixels, and scroll
+to move around. Exports always use full resolution.
+
+Use the **Undo** and **Redo** buttons, or **Ctrl+Z** to undo and **Ctrl+Y** or **Ctrl+Shift+Z** to redo. A completed
 drag is one change. New changes after undo discard the redo branch. History is
 limited to 100 changes and is discarded when the editor closes.
 

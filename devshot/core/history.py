@@ -38,6 +38,14 @@ class AnnotationHistory:
             self._states.pop(0)
         self._index = len(self._states) - 1
 
+    @property
+    def can_undo(self) -> bool:
+        return self._index > 0
+
+    @property
+    def can_redo(self) -> bool:
+        return self._index + 1 < len(self._states)
+
     def undo(self) -> list | None:
         if self._index == 0:
             return None

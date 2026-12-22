@@ -19,12 +19,11 @@ transform does the mapping for us.
 State machine
 -------------
 IDLE      ─── press on image, drawing tool ──→ DRAWING
-IDLE      ─── Select tool on object        ──→ SELECTED
 DRAWING   ─── release (big enough)          ──→ SELECTED
 DRAWING   ─── release (too small)           ──→ IDLE
 SELECTED  ─── press on handle               ──→ RESIZING  (Stage 8)
-SELECTED  ─── press on same object         ──→ MOVING
-SELECTED  ─── press on different object    ──→ SELECTED
+SELECTED  ─── press on its outline         ──→ MOVING    (any tool but pen)
+IDLE/SELECTED ─ Select tool, press object  ──→ MOVING
 SELECTED  ─── press on empty area          ──→ IDLE
 MOVING    ─── release                      ──→ SELECTED
 RESIZING  ─── release                      ──→ SELECTED  (Stage 8)
@@ -48,7 +47,7 @@ import enum
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QLineEdit, QWidget
+from PySide6.QtWidgets import QLineEdit, QPushButton, QWidget
 
 from devshot.core.history import AnnotationHistory
 
@@ -108,6 +107,7 @@ class AnnotationCanvas(QWidget):
 
     tool_changed      = Signal(object)   # ToolType
     text_input_active = Signal(bool)     # Stage 6
+    history_changed   = Signal(bool, bool)   # can undo, can redo
 
     _BG     = QColor("#0f0f12")
     _SHADOW = QColor(0, 0, 0, 60)
@@ -135,6 +135,19 @@ class AnnotationCanvas(QWidget):
         # Layout cache — computed in _update_layout()
         self._image_rect = QRect()
         self._scale: float = 1.0
+        self._actual_size = False   # True: 100% view, scrolled with the wheel
+        self._pan = QPoint()        # offset from centre in the 100% view
+
+        self._zoom_badge = QPushButton(self)
+        self._zoom_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._zoom_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._zoom_badge.setStyleSheet(
+            "QPushButton { background: #20202c; color: #b3b3c5;"
+            " border: 1px solid #303040; border-radius: 6px;"
+            " padding: 4px 10px; font-family: 'Segoe UI'; font-size: 11px; }"
+            "QPushButton:hover { background: #37374a; color: #ffffff; }"
+        )
+        self._zoom_badge.clicked.connect(self.toggle_actual_size)
 
         # Stage 6: inline text input widget (created/destroyed per interaction)
         self._text_input: QLineEdit | None = None
@@ -148,6 +161,10 @@ class AnnotationCanvas(QWidget):
     def set_tool(self, tool: ToolType) -> None:
         self._tool = tool
         self._preview = None
+        # A newly chosen drawing tool starts fresh, even over the last shape.
+        if tool != ToolType.SELECT and self._state in (_State.SELECTED, _State.IDLE):
+            self._selected = None
+            self._state = _State.IDLE
         if self._state == _State.DRAWING:
             self._state = _State.IDLE
         # Committing an open text input when switching tools
@@ -191,13 +208,70 @@ class AnnotationCanvas(QWidget):
         PAD = 80
         sx = max(1, self.width() - PAD) / max(img_w, 1)
         sy = max(1, self.height() - PAD) / max(img_h, 1)
-        self._scale = min(sx, sy, 1.0)
+        fit = min(sx, sy, 1.0)
+        self._scale = 1.0 if self._actual_size else fit
 
         draw_w = max(1, round(img_w * self._scale))
         draw_h = max(1, round(img_h * self._scale))
         ox = (self.width()  - draw_w) // 2
         oy = (self.height() - draw_h) // 2
+        if self._actual_size:
+            # Allow scrolling until each image edge has a margin.
+            max_x = max(0, (draw_w + PAD - self.width() + 1) // 2)
+            max_y = max(0, (draw_h + PAD - self.height() + 1) // 2)
+            self._pan = QPoint(
+                max(-max_x, min(max_x, self._pan.x())),
+                max(-max_y, min(max_y, self._pan.y())),
+            )
+            ox += self._pan.x()
+            oy += self._pan.y()
         self._image_rect = QRect(ox, oy, draw_w, draw_h)
+
+        size = f"{self._pixmap.width()} × {self._pixmap.height()}"
+        if self._actual_size:
+            text = "100% actual pixels · scroll to move · click to fit (Ctrl+1)"
+        elif fit < 1.0:
+            text = (f"Preview shrunk to {round(fit * 100)}% · exports full quality {size}"
+                    " · click for 100% (Ctrl+1)")
+        else:
+            text = f"100% · exports full quality {size}"
+        self._zoom_badge.setText(text)
+        self._zoom_badge.setEnabled(self._actual_size or fit < 1.0)
+        self._zoom_badge.adjustSize()
+        self._zoom_badge.move(
+            max(0, (self.width() - self._zoom_badge.width()) // 2),
+            self.height() - self._zoom_badge.height() - 6,
+        )
+
+    def toggle_actual_size(self) -> None:
+        """Switch between fitting the window and showing exact pixels."""
+        self._actual_size = not self._actual_size
+        self._pan = QPoint()
+        self._refresh_layout()
+
+    def _refresh_layout(self) -> None:
+        self._update_layout()
+        # Reposition any open text input to stay within the new geometry
+        if self._text_input is not None:
+            wpos = self._to_widget(getattr(self, "_pending_text_ipos", QPoint(0, 0)))
+            inp_w, inp_h = 360, 36
+            x = min(wpos.x(), self.width()  - inp_w - 4)
+            y = max(wpos.y() - inp_h - 6, 2)
+            self._text_input.setGeometry(x, y, inp_w, inp_h)
+        self.update()
+
+    def wheelEvent(self, event) -> None:
+        if not self._actual_size:
+            super().wheelEvent(event)
+            return
+        delta = event.pixelDelta()
+        if delta.isNull():
+            delta = event.angleDelta() / 2
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and not delta.x():
+            delta = QPoint(delta.y(), 0)
+        self._pan += delta
+        self._refresh_layout()
+        event.accept()
 
     def _to_image(self, pos: QPoint) -> QPoint:
         """Widget-space point → image-space point."""
@@ -222,12 +296,37 @@ class AnnotationCanvas(QWidget):
 
     def _update_cursor(self, ipos: QPoint) -> None:
         """Stage 8: update mouse cursor based on what is under ipos (image-space)."""
-        if self._tool == ToolType.SELECT and self._state == _State.SELECTED and self._selected is not None:
-            handle = self._selected.hit_handle(ipos)
+        if self._state in (_State.IDLE, _State.SELECTED):
+            target, handle = self._grab_target(ipos)
             if handle:
                 self.setCursor(_HANDLE_CURSORS[handle])
                 return
+            if target is not None:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                return
         self.unsetCursor()
+
+    def _editable_selection(self) -> AnnotationObject | None:
+        """Selected object that shows its box and can be dragged right now.
+
+        The pen is excluded so consecutive strokes, such as handwriting, can
+        start next to each other without grabbing the previous one.
+        """
+        return None if self._tool == ToolType.FREEHAND else self._selected
+
+    def _grab_target(self, ipos: QPoint) -> tuple[AnnotationObject | None, str | None]:
+        """Object a press at ipos would drag, plus the resize handle if any."""
+        selected = self._editable_selection()
+        if selected is not None:
+            handle = selected.hit_handle(ipos)
+            if handle:
+                return selected, handle
+        if self._tool == ToolType.SELECT:
+            return self._top_object_at(ipos), None
+        # Drawing tools only grab the outline, so the inside stays drawable.
+        if selected is not None and selected.outline_hit(ipos):
+            return selected, None
+        return None, None
 
     # ── Object factory ────────────────────────────────────────────────────
 
@@ -249,7 +348,10 @@ class AnnotationCanvas(QWidget):
                 return None   # TEXT handled separately; FREEHAND handled by caller
 
     def _top_object_at(self, ipos: QPoint) -> AnnotationObject | None:
-        """Return the topmost object whose hit area contains ipos."""
+        """Return the topmost object at ipos, preferring visible outlines."""
+        for obj in reversed(self._objects):
+            if obj.outline_hit(ipos):
+                return obj
         for obj in reversed(self._objects):
             if obj.hit_test(ipos):
                 return obj
@@ -336,14 +438,14 @@ class AnnotationCanvas(QWidget):
             obj = self._editing_object
             if text and text != obj.text:
                 obj.text = text
-                self._history.record(self._objects)
+                self._record()
             self._selected = obj
             self._state = _State.SELECTED
             self._editing_object = None
         elif text:
             obj = TextObject(ipos, text)
             self._objects.append(obj)
-            self._history.record(self._objects)
+            self._record()
             self._selected = obj
             self._state    = _State.SELECTED
 
@@ -359,6 +461,13 @@ class AnnotationCanvas(QWidget):
                 return True
         return super().eventFilter(watched, event)
 
+    def _record(self) -> None:
+        self._history.record(self._objects)
+        self._emit_history()
+
+    def _emit_history(self) -> None:
+        self.history_changed.emit(self._history.can_undo, self._history.can_redo)
+
     def undo(self) -> None:
         self._restore_history(False)
 
@@ -372,6 +481,7 @@ class AnnotationCanvas(QWidget):
             self._objects = objects
             self._selected = self._preview = None
             self._state = _State.IDLE
+            self._emit_history()
             self.update()
 
     # ── Mouse events ──────────────────────────────────────────────────────
@@ -390,40 +500,30 @@ class AnnotationCanvas(QWidget):
         wpos = event.position().toPoint()
         ipos = self._to_image(wpos)
 
-        if not self._on_image(wpos):
+        # Grab first: handles may extend past the image edge.
+        target, handle = self._grab_target(ipos)
+        if target is not None:
+            self._selected = target
+            self._gesture_changed = False
+            self._drag_start_w = wpos
+            self._drag_start_i = ipos
+            if handle:
+                target.begin_resize()
+                self._active_handle = handle
+                self._resize_origin = target.bounding_rect()
+                self._state = _State.RESIZING
+            else:
+                self._state = _State.MOVING
+            self.update()
+            return
+
+        if not self._on_image(wpos) or self._tool == ToolType.SELECT:
             self._selected = None
             self._state    = _State.IDLE
             self.update()
             return
 
-        if self._tool == ToolType.SELECT:
-            # --- Stage 8: check for handle hit first ---
-            if self._state == _State.SELECTED and self._selected is not None:
-                handle = self._selected.hit_handle(ipos)
-                if handle:
-                    self._selected.begin_resize()
-                    self._gesture_changed = False
-                    self._active_handle  = handle
-                    self._resize_origin  = self._selected.bounding_rect()
-                    self._drag_start_i   = ipos
-                    self._state          = _State.RESIZING
-                    return
-
-            # Prioritise selecting / starting a move on an existing object
-            hit = self._top_object_at(ipos)
-            if hit and self._state == _State.SELECTED and hit is self._selected:
-                # Press on currently-selected object → start moving
-                self._state        = _State.MOVING
-                self._gesture_changed = False
-                self._drag_start_w = wpos
-                self._drag_start_i = ipos
-                return
-            self._selected = hit
-            self._state = _State.SELECTED if hit else _State.IDLE
-            self.update()
-            return
-
-        # Drawing tools can start a new annotation anywhere on the image.
+        # Drawing tools can start a new annotation anywhere else on the image.
         self._selected = None
         # ── TEXT tool: open inline input instead of drawing ───────────────
         if self._tool == ToolType.TEXT:
@@ -503,7 +603,7 @@ class AnnotationCanvas(QWidget):
             self._preview.update_end(self._to_image(event.position().toPoint()))
             if self._preview.has_geometry(_MIN_PIXELS):
                 self._objects.append(self._preview)
-                self._history.record(self._objects)
+                self._record()
                 self._selected = self._preview
                 self._state    = _State.SELECTED
             else:
@@ -513,13 +613,13 @@ class AnnotationCanvas(QWidget):
 
         elif self._state == _State.MOVING:
             if self._gesture_changed:
-                self._history.record(self._objects)
+                self._record()
             self._state = _State.SELECTED
             self.update()
 
         elif self._state == _State.RESIZING:  # Stage 8
             if self._gesture_changed:
-                self._history.record(self._objects)
+                self._record()
             self._active_handle = None
             self._state = _State.SELECTED
             self.update()
@@ -544,7 +644,7 @@ class AnnotationCanvas(QWidget):
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and not mods:
             if self._selected and self._selected in self._objects:
                 self._objects.remove(self._selected)
-                self._history.record(self._objects)
+                self._record()
                 self._selected = None
                 self._state    = _State.IDLE
                 self.update()
@@ -571,14 +671,7 @@ class AnnotationCanvas(QWidget):
     # ── Resize / show ─────────────────────────────────────────────────────
 
     def resizeEvent(self, event) -> None:
-        self._update_layout()
-        # Reposition any open text input to stay within the new geometry
-        if self._text_input is not None:
-            wpos = self._to_widget(getattr(self, "_pending_text_ipos", QPoint(0, 0)))
-            inp_w, inp_h = 360, 36
-            x = min(wpos.x(), self.width()  - inp_w - 4)
-            y = max(wpos.y() - inp_h - 6, 2)
-            self._text_input.setGeometry(x, y, inp_w, inp_h)
+        self._refresh_layout()
         super().resizeEvent(event)
 
     def showEvent(self, event) -> None:
@@ -593,6 +686,9 @@ class AnnotationCanvas(QWidget):
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Antialiasing does not cover pixmaps; without this, small text in a
+        # shrunken preview loses pixels and looks jagged.
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         # 1 — dark background
         p.fillRect(self.rect(), self._BG)
@@ -616,8 +712,11 @@ class AnnotationCanvas(QWidget):
         p.translate(self._image_rect.x(), self._image_rect.y())
         p.scale(self._scale, self._scale)
 
+        editable = self._editable_selection()
         for obj in self._objects:
-            obj.paint(p, selected=(self._tool == ToolType.SELECT and obj is self._selected))
+            obj.paint(p, selected=obj is editable)
+            if self._tool == ToolType.SELECT and obj is not editable:
+                obj._draw_selection_ring(p, opacity=0.55)
 
         if self._preview is not None:
             self._preview.paint(p, selected=False)

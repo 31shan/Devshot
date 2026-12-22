@@ -123,6 +123,7 @@ sudo apt install libxkbcommon-x11-0 libfontconfig1 libxrender1 libxcb-icccm4 \
 | V | Select, move, or resize an annotation |
 | R / C / A / L / F / T / B / H | Rectangle / ellipse / arrow / line / pen / text / blur / highlight |
 | Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | Undo / redo (up to 100 completed changes) |
+| Ctrl+1 | Toggle fit-to-window / 100% actual pixels |
 | Delete / Backspace | Delete selection |
 | Esc / right-click (while selecting) | Cancel the capture |
 | Esc (in the editor) | Cancel typing or a drag, deselect, or close with a prompt for unexported annotations |

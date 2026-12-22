@@ -9,6 +9,8 @@ Keyboard shortcuts
     Shift + Enter  → render + copy to clipboard + close (no save)
     Ctrl + S       → render + save to file + close (no clipboard)
     Ctrl + C       → copy to clipboard  (stay open, keep annotating)
+    Ctrl+Z / Ctrl+Y → undo / redo
+    Ctrl + 1       → toggle the 100% (actual pixels) view
     Ctrl+Shift+C   → copy Markdown image link to clipboard  (Stage 12)
     Esc            → if object selected: deselect (handled by canvas)
                      if nothing selected: close, confirming unexported work
@@ -127,6 +129,7 @@ class EditorWindow(QWidget):
         self._toolbar = AnnotationToolbar(parent=self)
         self._toolbar.tool_changed.connect(self._canvas.set_tool)
         self._canvas.tool_changed.connect(self._toolbar.set_active)
+        self._canvas.history_changed.connect(self._toolbar.set_history_enabled)
         layout.addWidget(self._toolbar)
 
         # Give keyboard focus to the canvas immediately
@@ -182,6 +185,10 @@ class EditorWindow(QWidget):
         for seq in ("Ctrl+Y", "Ctrl+Shift+Z"):
             QShortcut(QKeySequence(seq), self).activated.connect(self._canvas.redo)
 
+        QShortcut(QKeySequence("Ctrl+1"), self).activated.connect(
+            self._canvas.toggle_actual_size
+        )
+
         # Keep references so we can enable/disable them (Gotcha #8)
         self._enter_shortcuts: list[QShortcut] = []
         for sc in self.findChildren(QShortcut):
@@ -227,8 +234,12 @@ class EditorWindow(QWidget):
     # ── Toolbar output button handler ─────────────────────────────────────
 
     def _on_toolbar_action(self, action_id: str) -> None:
-        """Handle the export buttons in the toolbar."""
+        """Handle the history and export buttons in the toolbar."""
         match action_id:
+            case "undo":
+                self._canvas.undo()
+            case "redo":
+                self._canvas.redo()
             case "copy":
                 self._action_copy()
             case "save":

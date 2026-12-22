@@ -65,7 +65,28 @@ _HANDLE_CURSORS = {
     "bc": Qt.CursorShape.SizeVerCursor,
     "ml": Qt.CursorShape.SizeHorCursor,
     "mr": Qt.CursorShape.SizeHorCursor,
+    "start": Qt.CursorShape.CrossCursor,   # line/arrow endpoints
+    "end": Qt.CursorShape.CrossCursor,
 }
+
+
+def _endpoint_handles(start: QPoint, end: QPoint) -> dict[str, QRect]:
+    """Return one handle per endpoint, leaving the shaft free for moving."""
+    h = _HANDLE_SIZE // 2
+    size = QSize(_HANDLE_SIZE, _HANDLE_SIZE)
+    return {
+        "end": QRect(end - QPoint(h, h), size),
+        "start": QRect(start - QPoint(h, h), size),
+    }
+
+
+def _near_segment(pos: QPoint, start: QPoint, end: QPoint, margin: int) -> bool:
+    """True if pos is within margin px of the segment from start to end."""
+    dx, dy = end.x() - start.x(), end.y() - start.y()
+    px, py = pos.x() - start.x(), pos.y() - start.y()
+    length_sq = dx * dx + dy * dy
+    t = max(0.0, min(1.0, (px * dx + py * dy) / length_sq)) if length_sq else 0.0
+    return math.hypot(px - t * dx, py - t * dy) <= margin
 
 
 def _make_handles(r: QRect) -> dict[str, QRect]:
@@ -132,6 +153,12 @@ class AnnotationObject:
             -margin, -margin, margin, margin
         ).contains(pos)
 
+    def outline_hit(self, pos: QPoint, margin: int = 8) -> bool:
+        """True if pos is near the visible edge, not merely inside the box."""
+        return self.hit_test(pos, margin) and not self.bounding_rect().adjusted(
+            margin, margin, -margin, -margin
+        ).contains(pos)
+
     def has_geometry(self, minimum_size: int) -> bool:
         rect = self.bounding_rect()
         return rect.width() >= minimum_size and rect.height() >= minimum_size
@@ -144,9 +171,10 @@ class AnnotationObject:
             Qt.PenJoinStyle.RoundJoin,
         )
 
-    def _draw_selection_ring(self, p: QPainter) -> None:
+    def _draw_selection_ring(self, p: QPainter, opacity: float = 1.0) -> None:
         r = self.bounding_rect().adjusted(-4, -4, 4, 4)
         p.save()
+        p.setOpacity(opacity)
         p.setPen(QPen(QColor("#4fc3f7"), 1, Qt.PenStyle.DashLine))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(r)
@@ -172,10 +200,17 @@ class AnnotationObject:
         """Return handle key if pos is within margin px of a handle, else None."""
         if not self.supports_resize():
             return None
+        # Keep room between the handles of small shapes so they can be moved.
+        if self._handle_span() < 40:
+            margin = 0
         for key, rect in self.get_handles().items():
             if rect.adjusted(-margin, -margin, margin, margin).contains(pos):
                 return key
         return None
+
+    def _handle_span(self) -> int:
+        rect = self.bounding_rect()
+        return min(rect.width(), rect.height())
 
     def _apply_rect(self, r: QRect) -> None:
         """Box shapes override this to store a new normalized rect."""
@@ -195,7 +230,7 @@ class AnnotationObject:
         self._apply_rect(QRect(QPoint(l, t), QPoint(ri, b)).normalized())
 
     def _draw_handles(self, p: QPainter) -> None:
-        """Paint the 8 blue handle squares (called inside paint() when selected)."""
+        """Paint the blue handle squares (called inside paint() when selected)."""
         p.save()
         p.setPen(QPen(QColor("#ffffff"), 1))
         p.setBrush(QBrush(QColor("#4fc3f7")))
@@ -286,6 +321,16 @@ class LineObject(AnnotationObject):
         delta = self._end - self._start
         return max(abs(delta.x()), abs(delta.y())) >= minimum_size
 
+    def outline_hit(self, pos: QPoint, margin: int = 8) -> bool:
+        return _near_segment(pos, self._start, self._end, margin)
+
+    def get_handles(self) -> dict[str, QRect]:
+        return _endpoint_handles(self._start, self._end)
+
+    def _handle_span(self) -> int:
+        delta = self._end - self._start
+        return max(abs(delta.x()), abs(delta.y()))
+
     def bounding_rect(self) -> QRect:
         return QRect(self._start, self._end).normalized()
 
@@ -309,14 +354,10 @@ class LineObject(AnnotationObject):
     def _resize_from_handles(
         self, handle: str, origin_rect: QRect, delta: QPoint
     ) -> None:
-        """Lines: handles on the left side drag start; right side drags end."""
-        if handle in ("tl", "bl", "ml"):
+        """Each handle drags its own endpoint."""
+        if handle == "start":
             self._start = self._resize_start + delta
-        elif handle in ("tr", "br", "mr"):
-            self._end = self._resize_end + delta
-        elif handle == "tc":
-            self._start = self._resize_start + delta
-        elif handle == "bc":
+        else:
             self._end = self._resize_end + delta
 
 
@@ -334,6 +375,16 @@ class ArrowObject(AnnotationObject):
     def has_geometry(self, minimum_size: int) -> bool:
         delta = self._end - self._start
         return max(abs(delta.x()), abs(delta.y())) >= minimum_size
+
+    def outline_hit(self, pos: QPoint, margin: int = 8) -> bool:
+        return _near_segment(pos, self._start, self._end, margin)
+
+    def get_handles(self) -> dict[str, QRect]:
+        return _endpoint_handles(self._start, self._end)
+
+    def _handle_span(self) -> int:
+        delta = self._end - self._start
+        return max(abs(delta.x()), abs(delta.y()))
 
     def bounding_rect(self) -> QRect:
         pad = self._HEAD_LEN + 4
@@ -403,8 +454,8 @@ class ArrowObject(AnnotationObject):
     def _resize_from_handles(
         self, handle: str, origin_rect: QRect, delta: QPoint
     ) -> None:
-        """Arrow: left-side handles move tail; right-side handles move head."""
-        if handle in ("tl", "bl", "ml", "tc"):
+        """Each handle drags its own endpoint: tail or head."""
+        if handle == "start":
             self._start = self._resize_start + delta
         else:
             self._end = self._resize_end + delta
@@ -565,6 +616,9 @@ class TextObject(AnnotationObject):
 
     def move_by(self, dx: int, dy: int) -> None:
         self._pos += QPoint(dx, dy)
+
+    def outline_hit(self, pos: QPoint, margin: int = 8) -> bool:
+        return self.hit_test(pos, margin)
 
     def update_end(self, pos: QPoint) -> None:
         pass   # text objects have no second endpoint
